@@ -5,6 +5,8 @@ All notable changes to vestigo are recorded here. The format follows
 
 ## Unreleased
 
+## 0.9.1 - 2026-12-06
+
 ### Added
 
 - `adopt_blob_file(..., durable=False)` takes the local store's fsyncs off the adopt: the
