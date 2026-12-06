@@ -18,7 +18,7 @@ import tempfile
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Buffer, Callable, Generator, Iterator
+from collections.abc import Buffer, Callable, Generator, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -161,17 +161,36 @@ class BlobStore(ABC):
                     break
                 dst.write(chunk)
 
-    def adopt_blob_file(self, artifact_id: str, version: int, source_path: Path) -> None:
+    def adopt_blob_file(
+        self, artifact_id: str, version: int, source_path: Path, *, durable: bool = True
+    ) -> None:
         """Publish a complete local file as the blob and consume it.
 
-        Durable on return, as ``open_blob_writer`` is. The source is gone once this
-        returns and kept if it raises. The default publishes from the path and unlinks
-        the source; the local store renames it into place, so the caller must own it
-        alone: a writable descriptor still open on it could change the blob after it is
-        published. A symlink or a file with another hard link is copied instead.
+        Durable on return, as ``open_blob_writer`` is, unless ``durable=False``: the
+        local store then flushes nothing and :meth:`sync_blob` makes the blob durable
+        later; the other backends are durable on return either way. The source is gone
+        once this returns and kept if it raises. The default publishes from the path and
+        unlinks the source; the local store renames it into place, so the caller must own
+        it alone: a writable descriptor still open on it could change the blob after it
+        is published. A symlink or a file with another hard link is copied instead.
         """
         self.publish_blob_from_path(artifact_id, version, source_path)
         source_path.unlink()
+
+    def sync_blob(self, artifact_id: str, version: int) -> None:
+        """Make a blob adopted with ``durable=False`` durable.
+
+        Nothing to do here, and nothing checked: the default adopt is durable on return.
+        Only the local store raises for an absent blob.
+        """
+
+    def sync_blobs(self, keys: Sequence[tuple[str, int]]) -> list[tuple[str, int]]:
+        """``sync_blob`` for each ``(artifact_id, version)``; the keys whose blob is absent.
+
+        What a finalize and a release run before a row says its bytes are stored. Nothing
+        to do here, and nothing checked.
+        """
+        return []
 
     @abstractmethod
     def delete_blob(self, artifact_id: str, version: int) -> bool:
@@ -300,39 +319,16 @@ class LocalBlobStore(BlobStore):
 
     def open_blob_writer(self, artifact_id: str, version: int) -> AbstractContextManager[BinaryIO]:
         """Open a streaming writer for a local blob with atomic commit."""
-        path = self._blob_path(artifact_id, version)
+        return _atomic_writer(self._blob_path(artifact_id, version), durable=True)
 
-        @contextmanager
-        def _writer() -> Generator[BinaryIO]:
-            fd, tmp_name = tempfile.mkstemp(
-                prefix=path.name + ".",
-                suffix=".tmp",
-                dir=path.parent,
-            )
-            tmp_path = Path(tmp_name)
-            handle = os.fdopen(fd, "wb")
-            try:
-                yield handle
-                handle.flush()
-                os.fsync(handle.fileno())
-                handle.close()
-                os.replace(tmp_path, path)
-                # The rename is in the directory, which has its own write-back; without
-                # this a power loss can keep the metadata row and lose the file.
-                _fsync_dir(path.parent)
-            except BaseException:
-                if not handle.closed:
-                    handle.close()
-                try:
-                    tmp_path.unlink()
-                except FileNotFoundError:
-                    pass
-                raise
+    def adopt_blob_file(
+        self, artifact_id: str, version: int, source_path: Path, *, durable: bool = True
+    ) -> None:
+        """Rename ``source_path`` into place, moving no bytes; on another filesystem, copy it.
 
-        return _writer()
-
-    def adopt_blob_file(self, artifact_id: str, version: int, source_path: Path) -> None:
-        """Rename ``source_path`` into place, moving no bytes; on another filesystem, copy it."""
+        With ``durable=False`` nothing is fsynced, a copy's write included, and the blob
+        may not survive a power loss until :meth:`sync_blob` returns.
+        """
         from vestigo.file_modes import PRIVATE_FILE
 
         path = self._blob_path(artifact_id, version)
@@ -340,23 +336,63 @@ class LocalBlobStore(BlobStore):
         if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
             # A rename moves a symlink, not what it names, and keeps a hard link's other
             # names on the blob's inode; either way the blob could still change.
-            super().adopt_blob_file(artifact_id, version, source_path)
+            self._adopt_by_copy(artifact_id, version, source_path, durable=durable)
             return
         # The mode open_blob_writer's mkstemp gives, whatever the producer's umask left.
         os.chmod(source_path, PRIVATE_FILE)
-        fd = os.open(source_path, os.O_RDWR)  # Windows fsyncs only a writable descriptor
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        if durable:
+            _fsync_file(source_path)
         try:
             os.replace(source_path, path)
         except OSError as exc:
             if exc.errno != errno.EXDEV:
                 raise
+            self._adopt_by_copy(artifact_id, version, source_path, durable=durable)
+            return
+        if durable:
+            _fsync_dir(path.parent)
+
+    def _adopt_by_copy(
+        self, artifact_id: str, version: int, source_path: Path, *, durable: bool
+    ) -> None:
+        """Copy the source in and unlink it: through ``open_blob_writer`` when ``durable``."""
+        if durable:
             super().adopt_blob_file(artifact_id, version, source_path)
             return
+        path = self._blob_path(artifact_id, version)
+        with open(source_path, "rb") as src, _atomic_writer(path, durable=False) as dst:
+            while True:
+                chunk = src.read(BLOB_STREAM_CHUNK_BYTES)
+                if not chunk:
+                    break
+                dst.write(chunk)
+        source_path.unlink()
+
+    def sync_blob(self, artifact_id: str, version: int) -> None:
+        """Flush a blob adopted with ``durable=False``, its bytes and then its directory entry.
+
+        Raises:
+            FileNotFoundError: the blob is absent.
+        """
+        path = self._blob_path(artifact_id, version)
+        _fsync_file(path)
         _fsync_dir(path.parent)
+
+    def sync_blobs(self, keys: Sequence[tuple[str, int]]) -> list[tuple[str, int]]:
+        """Flush each blob's bytes, then the directory once; the keys whose blob is absent.
+
+        Only on this host: a writer on another host sharing the directory over a network
+        filesystem must sync its own.
+        """
+        absent = []
+        for key in keys:
+            try:
+                _fsync_file(self._blob_path(*key))
+            except FileNotFoundError:
+                absent.append(key)
+        if len(absent) < len(keys):
+            _fsync_dir(self.blobs_dir)
+        return absent
 
     def blob_exists(self, artifact_id: str, version: int) -> bool:
         """Check if blob exists on local filesystem."""
@@ -398,6 +434,47 @@ def _remove_stale_temp_files(directory: Path, idle_seconds: float) -> int:
         except FileNotFoundError:
             continue  # its writer finished or gave up meanwhile
     return removed
+
+
+@contextmanager
+def _atomic_writer(path: Path, *, durable: bool) -> Generator[BinaryIO]:
+    """Write ``path`` through a temp file renamed over it on a clean exit, fsynced if durable."""
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=path.name + ".",
+        suffix=".tmp",
+        dir=path.parent,
+    )
+    tmp_path = Path(tmp_name)
+    handle = os.fdopen(fd, "wb")
+    try:
+        yield handle
+        handle.flush()
+        if durable:
+            os.fsync(handle.fileno())
+        handle.close()
+        os.replace(tmp_path, path)
+        if durable:
+            # The rename is in the directory, which has its own write-back; without
+            # this a power loss can keep the metadata row and lose the file.
+            _fsync_dir(path.parent)
+    except BaseException:
+        if not handle.closed:
+            handle.close()
+        try:
+            tmp_path.unlink()
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def _fsync_file(path: Path) -> None:
+    """Flush a file's bytes to disk."""
+    # Windows fsyncs only a writable descriptor; elsewhere a reader may flush a file.
+    fd = os.open(path, os.O_RDWR if sys.platform == "win32" else os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def _fsync_dir(path: Path) -> None:

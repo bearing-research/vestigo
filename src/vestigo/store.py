@@ -3224,6 +3224,10 @@ class ArtifactStore:
         for item in staged:
             if not self.blob_store.blob_exists(item.artifact_id, item.version):
                 raise _no_bytes_error(item.artifact_id, item.version)
+        # Flushed whoever wrote them: an adopt with durable=False may have left them unsynced.
+        gone = self.blob_store.sync_blobs([(s.artifact_id, s.version) for s in staged])
+        if gone:
+            raise _no_bytes_error(*gone[0])
         # Retried: a keyed advisory lock only serializes writers sharing an artifact id, so a
         # writer under another id can commit a ready row with our provenance between our
         # supersede and our promote, and the uniqueness index rejects us.
@@ -3440,16 +3444,23 @@ class ArtifactStore:
                     conn.rollback()
                     existing = None
 
-                if digest is None:
-                    # Recorded here, not at write time: every write path (bytes, streamed writer,
-                    # file, import) arrives here, and this is the moment the bytes become final.
-                    digest = self.blob_digest(artifact_id, version, blob_attempt)
+                if not checked:
+                    # Resolved once, so the bytes synced are the bytes checked: a pointer
+                    # another process wrote reads its canonical's.
+                    blob_key = self._blob_key(artifact_id, version, blob_attempt)
                     if digest is None:
+                        # Recorded here, not at write time: every write path (bytes, streamed
+                        # writer, file, import) arrives here, and this is the moment the bytes
+                        # become final.
+                        digest = self._streamed_digest(*blob_key)
+                        if digest is None:
+                            raise _no_bytes_error(artifact_id, version)
+                    elif not self.blob_store.blob_exists(*blob_key):
+                        # The caller's digest is no proof the bytes landed: a lost upload or a
+                        # crashed writer would leave a ready row a cache hit serves with nothing.
                         raise _no_bytes_error(artifact_id, version)
-                elif not checked:
-                    # The caller's digest is no proof the bytes landed: a lost upload or a
-                    # crashed writer would leave a ready row a cache hit serves with nothing.
-                    if not self.blob_exists(artifact_id, version, blob_attempt):
+                    # Flushed whoever wrote them: an adopt with durable=False may not have.
+                    if self.blob_store.sync_blobs([blob_key]):
                         raise _no_bytes_error(artifact_id, version)
                 checked = True
 
@@ -4045,14 +4056,31 @@ class ArtifactStore:
         self.blob_store.publish_blob_from_path(blob_id, version, source_path)
 
     def adopt_blob_file(
-        self, artifact_id: str, version: int, source_path: Path, attempt: str | None = None
+        self,
+        artifact_id: str,
+        version: int,
+        source_path: Path,
+        attempt: str | None = None,
+        *,
+        durable: bool = True,
     ) -> None:
         """Publish a complete local file as the blob and consume it (``BlobStore.adopt_blob_file``).
 
         Blocking; call via ``anyio.to_thread.run_sync``. A build passes its ``attempt``.
+        With ``durable=False`` the local store defers its fsyncs to :meth:`sync_blob`; a
+        finalize or a release flushes the bytes itself, so the sync only takes that wait
+        off their path.
         """
         blob_id = attempt_blob_id(artifact_id, attempt) if attempt else artifact_id
-        self.blob_store.adopt_blob_file(blob_id, version, source_path)
+        self.blob_store.adopt_blob_file(blob_id, version, source_path, durable=durable)
+
+    def sync_blob(self, artifact_id: str, version: int, attempt: str | None = None) -> None:
+        """Make a blob adopted with ``durable=False`` durable (``BlobStore.sync_blob``).
+
+        Blocking; call via ``anyio.to_thread.run_sync``. Pass the ``attempt`` the adopt had.
+        """
+        blob_id = attempt_blob_id(artifact_id, attempt) if attempt else artifact_id
+        self.blob_store.sync_blob(blob_id, version)
 
     def delete_attempt_blob(self, artifact_id: str, version: int, attempt: str) -> None:
         """Remove what a build attempt wrote, once it will never be promoted.

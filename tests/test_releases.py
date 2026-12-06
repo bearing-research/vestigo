@@ -1033,6 +1033,40 @@ class TestAttemptsAndFences:
         assert events[: events.index(f"key:{build_id}")] == ["size", "size"]
         assert {_state(ledger, v) for v in staged} == {"ready"}
 
+    def test_outputs_are_synced_before_the_release_is_accepted(
+        self, ledger: Ledger, monkeypatch: pytest.MonkeyPatch
+    ):
+        """An adopt with durable=False on this host leaves bytes unflushed."""
+        build_id = _build(ledger)
+        release = ledger.releases.prepare(build_id, "a1", "checkpoint")
+        staged = [_stage(ledger, release, "model", b"w"), _stage(ledger, release, "metrics", b"{}")]
+        synced: list[tuple[str, str]] = []
+        sync_blobs = ledger.store.blob_store.sync_blobs
+
+        def recording_sync(keys):
+            for artifact_id, version in keys:
+                synced.append((artifact_id, ledger.store.get_artifact(artifact_id, version).state))
+            return sync_blobs(keys)
+
+        monkeypatch.setattr(ledger.store.blob_store, "sync_blobs", recording_sync)
+        ledger.releases.accept(release.release_id, staged)
+
+        assert synced == [(s.artifact_id, "building") for s in staged]
+        assert {_state(ledger, v) for v in staged} == {"ready"}
+
+    def test_an_output_gone_before_its_sync_leaves_the_release_incomplete(
+        self, ledger: Ledger, monkeypatch: pytest.MonkeyPatch
+    ):
+        build_id = _build(ledger)
+        release = ledger.releases.prepare(build_id, "a1", "checkpoint")
+        staged = [_stage(ledger, release, "model", b"w")]
+
+        monkeypatch.setattr(ledger.store.blob_store, "sync_blobs", lambda keys: list(keys))
+        with pytest.raises(ReleaseIncomplete):
+            ledger.releases.accept(release.release_id, staged)
+
+        assert _state(ledger, staged[0]) == "building"
+
 
 class TestOneOpenExecution:
     """``open_build``: of two opens of one computation that both found nothing open, the

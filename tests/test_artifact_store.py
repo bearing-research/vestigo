@@ -2,7 +2,10 @@
 
 import hashlib
 import json
+import os
 import sqlite3
+import stat
+import sys
 import threading
 import time
 from contextlib import closing
@@ -5059,6 +5062,128 @@ class TestEachStagingHasItsOwnBytes:
         store.release_staged_import("acme", digest)
         assert self._read(store, digest) is None
         assert not store.blob_store.blob_exists(*shared)
+
+
+class TestDeferredAdopt:
+    """An adopt that defers its fsyncs, and the sync that makes the attempt's blob durable."""
+
+    @pytest.fixture
+    def store(self, backend_store):
+        return backend_store
+
+    def test_the_sync_flushes_the_attempt_s_blob_the_adopt_placed(
+        self, store, tmp_path, monkeypatch
+    ):
+        version = store.create_artifact("deferred", "prov-d")
+        source = tmp_path / "prepared"
+        source.write_bytes(_ipc_bytes(3))
+        inode = source.stat().st_ino
+        attempt = "cd" * 8
+        synced: list[tuple[bool, int]] = []
+        real_fsync = os.fsync
+
+        def recording_fsync(fd):
+            info = os.fstat(fd)
+            synced.append((stat.S_ISDIR(info.st_mode), info.st_ino))
+            real_fsync(fd)
+
+        monkeypatch.setattr(os, "fsync", recording_fsync)
+
+        store.adopt_blob_file("deferred", version, source, attempt=attempt, durable=False)
+        assert synced == []
+        store.sync_blob("deferred", version, attempt=attempt)
+
+        blobs_dir = store.blob_store.blobs_dir
+        if sys.platform == "win32":
+            assert synced == [(False, inode)]  # directories cannot be fsynced there
+        else:
+            assert synced == [(False, inode), (True, blobs_dir.stat().st_ino)]
+        assert store.read_blob("deferred", version, attempt) == _ipc_bytes(3)
+        assert store.read_blob("deferred", version) is None
+
+    @staticmethod
+    def _record_syncs(store, monkeypatch) -> list[tuple[str, int, str]]:
+        """Each blob sync from here on, with its version's state at that moment."""
+        synced: list[tuple[str, int, str]] = []
+        real_sync = store.blob_store.sync_blobs
+
+        def recording_sync(keys):
+            for blob_id, version in keys:
+                artifact_id = blob_id.split("~")[0]
+                synced.append((blob_id, version, store.get_artifact(artifact_id, version).state))
+            return real_sync(keys)
+
+        monkeypatch.setattr(store.blob_store, "sync_blobs", recording_sync)
+        return synced
+
+    def test_a_finalize_syncs_the_bytes_before_the_row_is_ready(self, store, tmp_path, monkeypatch):
+        """Whether or not the caller synced: a ready row must outlive a power loss."""
+        version = store.create_artifact("deferred", "prov-d")
+        source = tmp_path / "prepared"
+        source.write_bytes(_ipc_bytes(3))
+        attempt = "cd" * 8
+        store.adopt_blob_file("deferred", version, source, attempt=attempt, durable=False)
+        synced = self._record_syncs(store, monkeypatch)
+
+        store.finalize_artifact("deferred", version, "{}", 3, 100, blob_attempt=attempt)
+
+        assert synced == [(f"deferred~{attempt}", version, "building")]
+        assert store.get_artifact("deferred", version).state == "ready"
+
+    def test_a_finalize_together_syncs_every_output_before_any_is_ready(
+        self, store, tmp_path, monkeypatch
+    ):
+        staged = []
+        for name in ("left", "right"):
+            version = store.create_artifact(name, f"prov-{name}")
+            source = tmp_path / name
+            source.write_bytes(_ipc_bytes(2))
+            store.adopt_blob_file(name, version, source, durable=False)
+            staged.append(StagedVersion(name, version, "{}", 2, 100, "digest"))
+        synced = self._record_syncs(store, monkeypatch)
+
+        store.finalize_canonical_together(staged)
+
+        assert synced == [("left", 1, "building"), ("right", 1, "building")]
+        assert {store.get_artifact(s.artifact_id, s.version).state for s in staged} == {"ready"}
+
+    def test_a_finalize_whose_bytes_went_before_the_sync_is_refused(self, store, monkeypatch):
+        version = store.create_artifact("deferred", "prov-d")
+        store.write_blob("deferred", version, _ipc_bytes(3))
+
+        monkeypatch.setattr(store.blob_store, "sync_blobs", lambda keys: list(keys))
+        with pytest.raises(ValueError, match="has no bytes stored"):
+            store.finalize_artifact("deferred", version, "{}", 3, 100, content_sha256="d")
+
+        assert store.get_artifact("deferred", version).state == "building"
+
+    def test_a_finalize_together_whose_bytes_went_before_the_sync_makes_none_ready(
+        self, store, monkeypatch
+    ):
+        staged = []
+        for name in ("left", "right"):
+            version = store.create_artifact(name, f"prov-{name}")
+            store.write_blob(name, version, _ipc_bytes(2))
+            staged.append(StagedVersion(name, version, "{}", 2, 100, "digest"))
+        monkeypatch.setattr(store.blob_store, "sync_blobs", lambda keys: list(keys)[1:])
+
+        with pytest.raises(ValueError, match="right@v=1 has no bytes stored"):
+            store.finalize_canonical_together(staged)
+
+        assert {store.get_artifact(s.artifact_id, s.version).state for s in staged} == {"building"}
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="Windows fsyncs only a writable file")
+    @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root writes anyway")
+    def test_a_blob_only_readable_is_still_finalized(self, store):
+        """The flush needs no more access than the byte check before it did."""
+        version = store.create_artifact("deferred", "prov-d")
+        store.write_blob("deferred", version, _ipc_bytes(3))
+        blob = store.blob_store._blob_path("deferred", version)
+        blob.chmod(0o400)
+
+        store.finalize_artifact("deferred", version, "{}", 3, 100)
+
+        assert store.get_artifact("deferred", version).state == "ready"
 
 
 class TestPublicCallablesTheSuiteMissed:
