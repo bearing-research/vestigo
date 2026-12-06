@@ -14,7 +14,7 @@ All notable changes to vestigo are recorded here. The format follows
   build's `attempt`; the object stores are durable on return and their `sync_blob` does
   nothing. `BlobStore.sync_blobs(keys)` flushes several, the local store's directory
   once, and returns the keys whose blob is absent. A `BlobStore` subclass that overrides
-  `adopt_blob_file` takes the `durable` keyword.
+  `adopt_blob_file` takes the `durable` keyword. (#141)
 
 ### Changed
 
@@ -24,7 +24,7 @@ All notable changes to vestigo are recorded here. The format follows
   that is an fsync per output file and one of the directory, cheap when the bytes are
   already on disk; on the object stores nothing. A writer on another host sharing the
   blob directory over a network filesystem syncs its own, which this flush cannot reach.
-  The flush opens the file read-only, so a finalize still needs only read access to it.
+  The flush opens the file read-only, so a finalize still needs only read access to it. (#141)
 
 ## 0.9.0 - 2026-11-27
 
