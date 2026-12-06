@@ -5,6 +5,27 @@ All notable changes to vestigo are recorded here. The format follows
 
 ## Unreleased
 
+### Added
+
+- `adopt_blob_file(..., durable=False)` takes the local store's fsyncs off the adopt: the
+  rename (or the copy of a symlink, a hard-linked file or one on another filesystem) and
+  the 0600 mode are as before, and nothing is flushed. `sync_blob(artifact_id, version)`
+  then fsyncs the blob and its directory, on `BlobStore` and on `ArtifactStore` with a
+  build's `attempt`; the object stores are durable on return and their `sync_blob` does
+  nothing. `BlobStore.sync_blobs(keys)` flushes several, the local store's directory
+  once, and returns the keys whose blob is absent. A `BlobStore` subclass that overrides
+  `adopt_blob_file` takes the `durable` keyword. (#141)
+
+### Changed
+
+- `finalize_artifact`, `finalize_canonical_together` and a release's acceptance flush
+  each output's bytes (`sync_blobs`) before its row is ready, whoever on this host wrote
+  them: an adopt with `durable=False` may have left them unflushed. On the local store
+  that is an fsync per output file and one of the directory, cheap when the bytes are
+  already on disk; on the object stores nothing. A writer on another host sharing the
+  blob directory over a network filesystem syncs its own, which this flush cannot reach.
+  The flush opens the file read-only, so a finalize still needs only read access to it. (#141)
+
 ## 0.9.0 - 2026-11-27
 
 ### Added

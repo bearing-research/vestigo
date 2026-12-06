@@ -787,12 +787,19 @@ class ReleaseStore:
         return cursor.rowcount > 0
 
     def _sizes(self, staged: Sequence[StagedVersion]) -> dict[tuple[str, int], int | None]:
-        """Each output's stored size, None where it has no bytes."""
+        """Each output's stored size, None where it has no bytes, its bytes flushed.
+
+        Flushed because an adopt with ``durable=False`` on this host may have left them
+        in the page cache, and an accepted release must outlive a power loss.
+        """
         blobs = self._artifacts.blob_store
-        return {
+        sizes = {
             (item.artifact_id, item.version): blobs.blob_size(item.artifact_id, item.version)
             for item in staged
         }
+        for gone in blobs.sync_blobs([key for key, size in sizes.items() if size is not None]):
+            sizes[gone] = None  # deleted since its size was read
+        return sizes
 
     def _overtaken(self, conn: StoreConnection, staged: Sequence[StagedVersion]) -> list[str]:
         """The outputs whose id already has a newer ready or superseded version.

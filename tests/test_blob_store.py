@@ -605,6 +605,111 @@ class TestAdoptBlobFile:
         assert not store.blob_exists("artifact-1", 1)
         assert source.read_bytes() == b"payload"
 
+    def test_a_deferred_adopt_syncs_nothing_until_sync_blob(self, tmp_path: Path, monkeypatch):
+        """The same blob as a durable adopt (bytes, inode, 0600); the fsyncs move to the sync."""
+        store = LocalBlobStore(tmp_path / "blobs")
+        source = tmp_path / "output.arrow"
+        source.write_bytes(b"cell output " * 1000)
+        source.chmod(0o644)
+        inode = source.stat().st_ino
+        synced = _record_fsyncs(monkeypatch)
+
+        store.adopt_blob_file("artifact-1", 1, source, durable=False)
+
+        assert synced == []
+        assert not source.exists()
+        blob = store._blob_path("artifact-1", 1)
+        assert blob.stat().st_ino == inode
+        if os.name != "nt":
+            assert stat.S_IMODE(blob.stat().st_mode) == 0o600
+
+        store.sync_blob("artifact-1", 1)
+
+        assert store.read_blob("artifact-1", 1) == b"cell output " * 1000
+        if sys.platform == "win32":
+            assert synced == [(False, inode)]  # directories cannot be fsynced there
+        else:
+            assert synced == [(False, inode), (True, blob.parent.stat().st_ino)]
+
+    def test_a_deferred_adopt_across_devices_copies_without_syncing(
+        self, tmp_path: Path, monkeypatch
+    ):
+        store = LocalBlobStore(tmp_path / "blobs")
+        source = tmp_path / "output.arrow"
+        source.write_bytes(b"payload")
+        real_replace = os.replace
+
+        def cross_device(src, dst):
+            if Path(src) == source:
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            real_replace(src, dst)
+
+        monkeypatch.setattr(os, "replace", cross_device)
+        synced = _record_fsyncs(monkeypatch)
+
+        store.adopt_blob_file("artifact-1", 1, source, durable=False)
+
+        assert synced == []
+        assert not source.exists()
+        assert list(store.blobs_dir.glob("*.tmp")) == []
+        store.sync_blob("artifact-1", 1)
+        assert store.read_blob("artifact-1", 1) == b"payload"
+        assert synced[0] == (False, store._blob_path("artifact-1", 1).stat().st_ino)
+
+    def test_a_deferred_adopt_of_a_hard_linked_source_copies_without_syncing(
+        self, tmp_path: Path, monkeypatch
+    ):
+        store = LocalBlobStore(tmp_path / "blobs")
+        source = tmp_path / "output.arrow"
+        source.write_bytes(b"payload")
+        other = tmp_path / "other-name.arrow"
+        os.link(source, other)
+        synced = _record_fsyncs(monkeypatch)
+
+        store.adopt_blob_file("artifact-1", 1, source, durable=False)
+        with open(other, "r+b") as f:
+            f.write(b"CHANGED")
+
+        assert synced == []
+        assert not source.exists()
+        store.sync_blob("artifact-1", 1)
+        assert store.read_blob("artifact-1", 1) == b"payload"
+
+    def test_several_blobs_sync_their_files_and_the_directory_once(
+        self, tmp_path: Path, monkeypatch
+    ):
+        store = LocalBlobStore(tmp_path / "blobs")
+        for version in (1, 2):
+            store.write_blob("artifact-1", version, b"payload")
+        inodes = [store._blob_path("artifact-1", v).stat().st_ino for v in (1, 2)]
+        synced = _record_fsyncs(monkeypatch)
+
+        absent = store.sync_blobs([("artifact-1", 1), ("artifact-1", 3), ("artifact-1", 2)])
+
+        assert absent == [("artifact-1", 3)]
+        files = [(False, inode) for inode in inodes]
+        if sys.platform == "win32":
+            assert synced == files  # directories cannot be fsynced there
+        else:
+            assert synced == [*files, (True, store.blobs_dir.stat().st_ino)]
+
+    def test_syncing_an_absent_blob_raises(self, tmp_path: Path):
+        store = LocalBlobStore(tmp_path / "blobs")
+
+        with pytest.raises(FileNotFoundError):
+            store.sync_blob("artifact-1", 1)
+
+    def test_an_object_store_adopts_durably_either_way(self, s3_store, tmp_path: Path):
+        source = tmp_path / "output.arrow"
+        source.write_bytes(b"payload")
+
+        s3_store.adopt_blob_file("artifact-1", 1, source, durable=False)
+        s3_store.sync_blob("artifact-1", 1)
+        assert s3_store.sync_blobs([("artifact-1", 1)]) == []
+
+        assert not source.exists()
+        assert s3_store.read_blob("artifact-1", 1) == b"payload"
+
     def test_an_object_store_uploads_and_unlinks(self, s3_store, tmp_path: Path):
         source = tmp_path / "output.arrow"
         source.write_bytes(b"payload")
@@ -626,6 +731,20 @@ class TestAdoptBlobFile:
             s3_store.adopt_blob_file("artifact-1", 1, source)
 
         assert source.read_bytes() == b"payload"
+
+
+def _record_fsyncs(monkeypatch) -> list[tuple[bool, int]]:
+    """Record each ``os.fsync`` from here on as (on a directory, its inode), then do it."""
+    synced: list[tuple[bool, int]] = []
+    real_fsync = os.fsync
+
+    def recording_fsync(fd):
+        info = os.fstat(fd)
+        synced.append((stat.S_ISDIR(info.st_mode), info.st_ino))
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", recording_fsync)
+    return synced
 
 
 def _client_error(status: int, code: str, operation: str):

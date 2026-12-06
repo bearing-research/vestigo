@@ -41,8 +41,16 @@ The package exports nothing at its top level; a consumer imports each module.
   `Remote` input to. Every store's `adopt_blob_file(artifact_id, version, path)`
   publishes a complete local file and consumes it; the local store renames it into
   place (0600, durable on return) and copies a symlink, a hard-linked file or one on
-  another filesystem, so the caller must hold the file alone.
-  `ArtifactStore.adopt_blob_file(..., attempt=None)` does it under a build attempt's key.
+  another filesystem, so the caller must hold the file alone. With `durable=False`
+  the local store fsyncs nothing, a copy included, and `sync_blob(artifact_id, version)`
+  flushes the blob and its directory later; the object stores are durable on return
+  either way and their `sync_blob` does nothing.
+  `ArtifactStore.adopt_blob_file(..., attempt=None, durable=True)` and
+  `ArtifactStore.sync_blob(..., attempt=None)` do it under a build attempt's key.
+  A finalize and a release flush every output's bytes (`sync_blobs(keys)`, each file
+  then the directory once) before its row is ready, so a caller's own sync only takes
+  that wait off their path. The flush reaches this host's page cache only: a writer on
+  another host sharing the blob directory over a network filesystem syncs its own.
 - `vestigo.build_store`: `BuildStore(db_path, dialect=None, clock=None)`,
   whose `close()` closes the dialect it made when none was passed and whose `now()` is
   the time every lease decision reads (the injected clock, else the database's),
