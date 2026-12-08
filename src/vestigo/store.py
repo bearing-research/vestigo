@@ -182,7 +182,9 @@ def _ancestor_of(input_uri: str, recorded: object) -> tuple[str, int] | None:
     ):
         return None
     artifact_id, separator, version = recorded.partition("@v=")
-    if not separator or not version.isdigit():
+    # ASCII digits only: ``isdigit`` also takes "²", which ``int`` refuses, and other
+    # scripts' digits, which no version the store writes holds.
+    if not separator or not (version.isascii() and version.isdigit()):
         return None
     return artifact_id, int(version)
 
@@ -232,7 +234,11 @@ def _unwritable_key_sql(alias: str) -> str:
 
 # A sweep batch holds it exclusively; a writer that can create a hold, shared
 # (``ArtifactStore._hold_off_sweeps``).
-_SWEEP_KEY = "__gc__"
+# Advisory keys of the ledger's own, each holding "/", which no artifact id may: an id
+# spelling one took the lock its writer already held, or the sweep's, and deadlocked.
+_SWEEP_KEY = "vestigo/sweep"
+_AUDIT_KEY = "vestigo/audit"
+_SCHEMA_KEY = "vestigo/schema"
 
 # What holds a version: each table of (artifact_id, version) rows, and the condition its
 # rows hold under. The one list a sweep's selection reads (``_holds``) and its claim reads
@@ -907,7 +913,7 @@ def _add_publication_credits(conn: StoreConnection, dialect: SqlDialect) -> None
             conn.execute(f"ALTER TABLE artifact_publications ADD COLUMN {column} TEXT")
 
 
-_PUBLICATION_ID = re.compile(r"^[0-9a-f]{64}$")
+_PUBLICATION_ID = re.compile(r"[0-9a-f]{64}")
 
 
 def publication_id(token: str) -> str:
@@ -925,7 +931,7 @@ def publication_key(token_or_id: str) -> str:
     be confused. Only routes behind authentication may take an id: on a public route
     the id would work as the link.
     """
-    return token_or_id if _PUBLICATION_ID.match(token_or_id) else publication_id(token_or_id)
+    return token_or_id if _PUBLICATION_ID.fullmatch(token_or_id) else publication_id(token_or_id)
 
 
 def _hash_publication_tokens(conn: StoreConnection, dialect: SqlDialect) -> None:
@@ -936,7 +942,7 @@ def _hash_publication_tokens(conn: StoreConnection, dialect: SqlDialect) -> None
     del dialect
     rows = conn.execute("SELECT token FROM artifact_publications").fetchall()
     for token in [row["token"] for row in rows]:
-        if _PUBLICATION_ID.match(token):
+        if _PUBLICATION_ID.fullmatch(token):
             continue
         hashed = publication_id(token)
         conn.execute("UPDATE artifact_publications SET token = ? WHERE token = ?", (hashed, token))
@@ -944,7 +950,7 @@ def _hash_publication_tokens(conn: StoreConnection, dialect: SqlDialect) -> None
     # table each time, under the schema lock at startup.
     audit = conn.execute("SELECT seq, value FROM registry_audit WHERE key = 'token'").fetchall()
     for row in audit:
-        if row["value"] and not _PUBLICATION_ID.match(row["value"]):
+        if row["value"] and not _PUBLICATION_ID.fullmatch(row["value"]):
             conn.execute(
                 "UPDATE registry_audit SET value = ? WHERE seq = ?",
                 (publication_id(row["value"]), row["seq"]),
@@ -1112,7 +1118,7 @@ _ABANDONED_WRITE_SECONDS = 3600.0
 _EVICT_TO_FRACTION = 0.8
 
 # A canonical uuid4, the shape of every id the store mints (``uuid.uuid4()``).
-_MINTED_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+_MINTED_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 
 
 def _add_use_and_minted(conn: StoreConnection, dialect: SqlDialect) -> None:
@@ -1135,7 +1141,7 @@ def _add_use_and_minted(conn: StoreConnection, dialect: SqlDialect) -> None:
         )
         ids = [row["id"] for row in conn.execute("SELECT DISTINCT id FROM artifact_versions")]
         for artifact_id in ids:
-            if _MINTED_ID.match(artifact_id):
+            if _MINTED_ID.fullmatch(artifact_id):
                 conn.execute("UPDATE artifact_versions SET minted = 1 WHERE id = ?", (artifact_id,))
 
 
@@ -1180,7 +1186,7 @@ def _one_active_publication(conn: StoreConnection, dialect: SqlDialect) -> None:
     ).fetchall()
     if duplicates and dialect.name != "sqlite":
         # As _serialize_audit: seq order must be commit order for a follower of the audit.
-        dialect.begin_write(conn, "registry_audit")
+        dialect.begin_write(conn, _AUDIT_KEY)
     now = time.time()
     for row in duplicates:
         conn.execute(
@@ -1841,7 +1847,7 @@ class ArtifactStore:
                 # creators race in the system catalog and all but one fail on
                 # pg_type_typname_nsp_index, which is exactly a multi-node first boot. Both scripts
                 # share one transaction so the lock covers them.
-                self._dialect.begin_write(conn, "__schema__")
+                self._dialect.begin_write(conn, _SCHEMA_KEY)
                 self._dialect.execute_ddl(conn, _SCHEMA_SQL)
                 self._dialect.execute_ddl(conn, _REGISTRY_SCHEMA_SQL)
                 self._dialect.execute_ddl(conn, _PUBLICATION_SCHEMA_SQL)
@@ -1864,7 +1870,7 @@ class ArtifactStore:
                 columns = {row["name"] for row in cursor.fetchall()}
 
                 if "tenant" not in columns:
-                    self._dialect.begin_write(conn, "__schema__")
+                    self._dialect.begin_write(conn, _SCHEMA_KEY)
                     # Looked at again under the lock: another process may have added it.
                     if not self._dialect.column_exists(conn, "artifact_versions", "tenant"):
                         conn.execute("ALTER TABLE artifact_versions ADD COLUMN tenant TEXT")
@@ -1882,7 +1888,7 @@ class ArtifactStore:
                 # remain and the index exists. One write transaction for the check and the
                 # rebuild: DROP INDEX alone would commit by itself, so a failure part way left no
                 # index, and two processes upgrading together could interleave.
-                self._dialect.begin_write(conn, "__schema__")
+                self._dialect.begin_write(conn, _SCHEMA_KEY)
                 has_null_tenant = (
                     conn.execute(
                         "SELECT 1 FROM artifact_versions WHERE tenant IS NULL LIMIT 1"
@@ -1923,7 +1929,7 @@ class ArtifactStore:
 
                 # A database without the table has no names to rebuild.
                 if self._names_need_tenant(conn):
-                    self._dialect.begin_write(conn, "__schema__")
+                    self._dialect.begin_write(conn, _SCHEMA_KEY)
                     # Looked at again under the lock: another process may have rebuilt it.
                     if self._names_need_tenant(conn):
                         # Recreate the table: SQLite cannot change a primary key.
@@ -1960,7 +1966,7 @@ class ArtifactStore:
                 # that died part way would leave a store stamped current without what
                 # the rest adds (migration 10's index, which an existing store gets from
                 # the migration, after revoking duplicate active rows).
-                self._dialect.begin_write(conn, "__schema__")
+                self._dialect.begin_write(conn, _SCHEMA_KEY)
                 self._dialect.execute_ddl(
                     conn,
                     _SCHEMA_SQL
@@ -1975,7 +1981,7 @@ class ArtifactStore:
 
             if table_exists:
                 # Registry and publication tables, for a database from before them.
-                self._dialect.begin_write(conn, "__schema__")
+                self._dialect.begin_write(conn, _SCHEMA_KEY)
                 self._dialect.execute_ddl(conn, _REGISTRY_SCHEMA_SQL + _PUBLICATION_SCHEMA_SQL)
                 if not self._dialect.column_exists(conn, "registry_audit", "from_artifact_id"):
                     conn.execute("ALTER TABLE registry_audit ADD COLUMN from_artifact_id TEXT")
@@ -1989,7 +1995,7 @@ class ArtifactStore:
             # the store current between them, so one killed part way lacks what came
             # after, which no migration makes.
             if table_exists and _first_boot_missing(conn):
-                self._dialect.begin_write(conn, "__schema__")
+                self._dialect.begin_write(conn, _SCHEMA_KEY)
                 if _first_boot_missing(conn):  # Looked at again under the lock.
                     self._dialect.execute_ddl(conn, _SCHEMA_SQL)
                     _one_active_publication(conn, self._dialect)
@@ -2040,7 +2046,7 @@ class ArtifactStore:
             self._hold_off_sweeps(conn)
             version, was_minted = self._next_version(conn, artifact_id, tenant)
             if release_id is not None:
-                self._stage_under(conn, release_id, final=False)
+                self._stage_under(conn, release_id, tenant, final=False)
 
             input_versions_json = json.dumps(input_versions) if input_versions else None
             definition_id = (
@@ -2078,7 +2084,9 @@ class ArtifactStore:
         finally:
             conn.close()
 
-    def _stage_under(self, conn: StoreConnection, release_id: str, *, final: bool) -> None:
+    def _stage_under(
+        self, conn: StoreConnection, release_id: str, tenant: str | None, *, final: bool
+    ) -> None:
         """Hold *release_id*'s build key shared and refuse a settled release, on the
         transaction that writes a row staged under it.
 
@@ -2091,7 +2099,8 @@ class ArtifactStore:
 
         Raises:
             ValueError: *release_id* names no release, one accepted, rejected or
-                abandoned, or with *final* one that is not a ``final``.
+                abandoned, one of another tenant than *tenant*, or with *final* one that
+                is not a ``final``.
         """
         row = conn.execute(
             "SELECT build_id FROM build_releases WHERE release_id = ?", (release_id,)
@@ -2104,9 +2113,13 @@ class ArtifactStore:
         self._dialect.share_write(conn, row["build_id"])
         row = one(
             conn.execute(
-                "SELECT kind, state FROM build_releases WHERE release_id = ?", (release_id,)
+                "SELECT kind, state, tenant FROM build_releases WHERE release_id = ?",
+                (release_id,),
             )
         )
+        if (row["tenant"] or "") != (tenant or ""):
+            conn.rollback()
+            raise ValueError(f"release {release_id} is another tenant's")
         if row["state"] in ("preparing", "prepared") and (not final or row["kind"] == "final"):
             return
         conn.rollback()
@@ -2468,7 +2481,7 @@ class ArtifactStore:
         commit: two processes opening a database together would otherwise both apply
         migration N, and the loser of a non-idempotent one would fail.
         """
-        self._dialect.begin_write(conn, "__schema__")
+        self._dialect.begin_write(conn, _SCHEMA_KEY)
         self._dialect.execute_ddl(conn, _SCHEMA_VERSION_SQL)
         row = conn.execute("SELECT MAX(version) AS version FROM schema_version").fetchone()
         current = row["version"] if row is not None and row["version"] is not None else None
@@ -2624,7 +2637,7 @@ class ArtifactStore:
         )
         conn = self._get_connection()
         try:
-            self._dialect.begin_write(conn, f"import_staging:{effective_tenant}")
+            self._dialect.begin_write(conn, f"vestigo/import-staging/{effective_tenant}")
             mine = conn.execute(f"SELECT state FROM import_staging {_ONE_STAGING}", key).fetchone()
             lost = mine is None or mine["state"] != "uploading"
             if lost:
@@ -2758,7 +2771,7 @@ class ArtifactStore:
         effective_tenant = tenant or ""
         conn = self._get_connection()
         try:
-            self._dialect.begin_write(conn, f"import_staging:{effective_tenant}")
+            self._dialect.begin_write(conn, f"vestigo/import-staging/{effective_tenant}")
             token = self._ready_staging(effective_tenant, content_sha256, conn)
             if token is not None:
                 conn.execute(
@@ -3142,7 +3155,7 @@ class ArtifactStore:
                 self._hold_off_sweeps(conn)
                 new_version, was_minted = self._next_version(conn, artifact_id, tenant)
                 if release_id is not None:
-                    self._stage_under(conn, release_id, final=True)
+                    self._stage_under(conn, release_id, tenant, final=True)
                 # The source again, locked as a pointer's target is: a sweep or a delete
                 # that took it since the look above leaves no row, and one that comes
                 # after waits for the copy's row and the edges below.
@@ -3959,7 +3972,7 @@ class ArtifactStore:
         serializes writers.
         """
         if self._dialect.name != "sqlite":
-            self._dialect.begin_write(conn, "registry_audit")
+            self._dialect.begin_write(conn, _AUDIT_KEY)
 
     def _audit_in_connection(
         self,
@@ -4718,7 +4731,7 @@ class ArtifactStore:
             effective_tenant = tenant if tenant is not None else ""
             # The audit's key (SQLite's write lock) before the read, so the deletion is
             # audited from what it deleted.
-            self._dialect.begin_write(conn, "registry_audit")
+            self._dialect.begin_write(conn, _AUDIT_KEY)
             cursor = conn.execute(
                 "SELECT artifact_id, version FROM artifact_names WHERE name = ? AND tenant = ?",
                 (name, effective_tenant),
@@ -5270,7 +5283,7 @@ class ArtifactStore:
         try:
             effective_tenant = tenant if tenant is not None else ""
             # As in delete_name.
-            self._dialect.begin_write(conn, "registry_audit")
+            self._dialect.begin_write(conn, _AUDIT_KEY)
             cursor = conn.execute(
                 "SELECT artifact_id, version FROM artifact_aliases "
                 "WHERE name = ? AND alias = ? AND tenant = ?",
@@ -5624,7 +5637,7 @@ class ArtifactStore:
             effective_tenant = tenant if tenant is not None else ""
             # Lock before reading, or a reject or newer request committed in between is
             # consumed while the stale change read here is applied.
-            self._dialect.begin_write(conn, "registry_audit")
+            self._dialect.begin_write(conn, _AUDIT_KEY)
             cursor = conn.execute(
                 "SELECT name, alias, action, artifact_id, version, requested_by, "
                 "requested_at, tenant "
@@ -5744,7 +5757,7 @@ class ArtifactStore:
         try:
             effective_tenant = tenant if tenant is not None else ""
             # Lock before reading, so an approve cannot apply the change rejected here.
-            self._dialect.begin_write(conn, "registry_audit")
+            self._dialect.begin_write(conn, _AUDIT_KEY)
             cursor = conn.execute(
                 "SELECT name, alias, action, artifact_id, version, requested_by, "
                 "requested_at, tenant "

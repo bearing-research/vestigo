@@ -75,6 +75,22 @@ All notable changes to vestigo are recorded here. The format follows
   store could stay over `max_bytes` pass after pass with idle versions nothing held. (#148)
 - A sweep that raises in a later batch deletes the bytes of the batches it committed
   before raising; their rows were gone, so no later sweep could find them. (#148)
+- A release takes only its own tenant's rows: `attach` leaves another tenant's row
+  alone, and `create_artifact` and `stage_promotion` refuse a `release_id` of another
+  tenant's release (`ValueError`). Accepting it made the other tenant's row current
+  under this tenant's release and references. (#PR)
+- On Postgres a nested store call that ends without committing or rolling back (an
+  idempotent `set_alias`, a raise after its lock) rolls back what it took. Its lock or
+  write stayed on the caller's open transaction until that ended. (#PR)
+- The ledger's own advisory-lock keys (the sweep's, the audit's, the schema's, a
+  `create_tables` table's, an import staging's) hold `/`, which no artifact id may. An
+  id such as `__gc__` took the sweep's key, and on Postgres two of its writers
+  deadlocked. (#PR)
+- `lapse_lease` fences the attempt whose lease it ends, and a release checks the fence:
+  a host clock stepped back made the lapsed lease live again, and the attempt's release
+  was accepted. (#PR)
+- A publication id and a minted id are matched whole, and a lineage edge's version only
+  in ASCII digits: `x@v=²` raised in every sweep's reachability read. (#PR)
 
 ## 0.9.1 - 2026-12-06
 

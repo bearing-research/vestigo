@@ -938,6 +938,31 @@ class TestPooledConnectionLifecycle:
             outer.close()
         assert dialect._local.lease is None
 
+    @pytest.mark.parametrize("left", ["lock", "write", "failure"])
+    def test_a_nested_close_leaves_the_outer_nothing_it_took(self, dialect, postgres_dsn, left):
+        """A nested call that neither commits nor rolls back (an idempotent return, a
+        raise after begin_write) took its lock, write or failure onto the outer's
+        transaction, held until the outer ended (audit B3)."""
+        outer = dialect.connect()
+        try:
+            outer.execute("SELECT 1").fetchone()
+            inner = dialect.connect()
+            if left == "lock":
+                dialect.begin_write(inner, "a1")
+            elif left == "write":
+                inner.execute("INSERT INTO t VALUES (1)")
+            else:
+                with pytest.raises(psycopg.Error):
+                    inner.execute("SELECT * FROM no_such_table")
+            inner.close()
+
+            assert _lock_is_free(postgres_dsn, "a1") is True
+            assert outer.execute("SELECT 1").fetchone()[0] == 1
+            outer.commit()
+        finally:
+            outer.close()
+        assert _count(dialect) == 0
+
     def test_a_close_from_another_thread_returns_the_connection(self, postgres_dsn, monkeypatch):
         # Released through the record captured at connect, not the closing thread's state.
         monkeypatch.setattr(sql_backend, "_POOL_TIMEOUT_SECONDS", 2.0)

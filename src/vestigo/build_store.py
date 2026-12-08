@@ -423,7 +423,7 @@ class BuildStore:
                     ("build_console_chunks", _CONSOLE_SCHEMA_SQL),
                 ):
                     if not self._dialect.schema_exists(conn, table):
-                        self._dialect.begin_write(conn, "__build_schema__")
+                        self._dialect.begin_write(conn, "vestigo/build-schema")
                         self._dialect.execute_ddl(conn, script)
                         conn.commit()
                 self._add_release_columns(conn)
@@ -432,7 +432,7 @@ class BuildStore:
             table_exists = self._dialect.schema_exists(conn, "artifact_builds")
 
             if table_exists and self._missing_legacy_columns(conn):
-                self._dialect.begin_write(conn, "__build_schema__")
+                self._dialect.begin_write(conn, "vestigo/build-schema")
                 # Looked at again under the lock: another process may have added them.
                 missing = self._missing_legacy_columns(conn)
                 if "lease_owner" in missing:
@@ -451,7 +451,7 @@ class BuildStore:
                     conn.execute("ALTER TABLE artifact_builds ADD COLUMN logs TEXT")
                 conn.commit()
 
-            self._dialect.begin_write(conn, "__build_schema__")
+            self._dialect.begin_write(conn, "vestigo/build-schema")
             if not table_exists:
                 self._dialect.execute_ddl(conn, _BUILD_SCHEMA_SQL)
             script = _ATTEMPT_SCHEMA_SQL + _CONSOLE_SCHEMA_SQL
@@ -487,7 +487,7 @@ class BuildStore:
         }
         if all(self._dialect.column_exists(conn, table, column) for table, column in columns):
             return
-        self._dialect.begin_write(conn, "__build_schema__")
+        self._dialect.begin_write(conn, "vestigo/build-schema")
         # Re-checked under the lock: another node starting at once may have added them.
         for (table, column), declaration in columns.items():
             if not self._dialect.column_exists(conn, table, column):
@@ -1035,7 +1035,8 @@ class BuildStore:
         """End ``lease_owner``'s lease now, for good, from any thread or process.
 
         Unlike a renewal to zero seconds, which leaves the lease live through its
-        deadline, it clears the owner, so no later renewal can take it up again. Under
+        deadline, it clears the owner, so no later renewal can take it up again, and
+        fences the attempt, so no clock stepped back makes it live again. Under
         the build's key, so it waits for an acceptance or an attempt opening that already
         holds the lease, and either fences what follows. Returns False unless
         ``lease_owner`` holds it and the build is building, and with ``attempt`` unless
@@ -1057,9 +1058,19 @@ class BuildStore:
             if attempt is not None:
                 sql += " AND attempt = ?"
                 params.append(attempt)
-            cursor = conn.execute(sql, params)
+            lapsed = conn.execute(sql, params).rowcount > 0
+            if lapsed:
+                # For good, not only past its deadline: a clock stepped back would make
+                # the deadline live again, and the attempt with it.
+                row = one(
+                    conn.execute(
+                        "SELECT attempt FROM artifact_builds WHERE build_id = ?", (build_id,)
+                    )
+                )
+                if row["attempt"] is not None:
+                    _fence(conn, build_id, row["attempt"], lapsed_at)
             conn.commit()
-            return cursor.rowcount > 0
+            return lapsed
         finally:
             conn.close()
 

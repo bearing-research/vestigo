@@ -275,7 +275,13 @@ def _stage(
         else checkpoint_output_key(PARENT, release.build_id, release.sequence, name)
     )
     version = ledger.store.create_artifact(
-        artifact_id, key, SPEC, computation_key=PARENT, minted=True, release_id=release.release_id
+        artifact_id,
+        key,
+        SPEC,
+        tenant=release.tenant or None,
+        computation_key=PARENT,
+        minted=True,
+        release_id=release.release_id,
     )
     if write:
         ledger.store.write_blob(artifact_id, version, data)
@@ -543,6 +549,22 @@ class TestCheckpointsAndFinals:
         with pytest.raises(ValueError, match="belongs to tenant ''"):
             ledger.releases.prepare(_build(ledger), "a1", "checkpoint", tenant="acme")
 
+    def test_a_release_takes_no_row_of_another_tenant(self, ledger: Ledger):
+        """Neither attached nor created under it: its acceptance would make another
+        tenant's row current under this tenant's release (audit B2)."""
+        theirs = ledger.store.create_artifact("their-model", "prov-theirs", SPEC, tenant="b")
+        release = ledger.releases.prepare(_build(ledger, tenant="a"), "a1", "checkpoint")
+
+        assert ledger.releases.attach(release.release_id, "a1", [("their-model", theirs)]) == 0
+        with pytest.raises(ValueError, match="another tenant's"):
+            ledger.store.create_artifact(
+                "c-row", "prov-c", SPEC, tenant="c", release_id=release.release_id
+            )
+        with pytest.raises(ValueError, match="another tenant's"):
+            ledger.store.create_artifact("c-row", "prov-c", SPEC, release_id=release.release_id)
+        assert ledger.store.get_artifact("their-model", theirs).release_id is None
+        assert ledger.store.list_versions_by_id_prefix("c-row") == []
+
 
 class TestAttemptsAndFences:
     """Crashes, resumes and leases: which attempt may touch a build's releases."""
@@ -683,6 +705,22 @@ class TestAttemptsAndFences:
         assert not ledger.builds.renew_lease(build_id, "runner-1", 60.0)
         with pytest.raises(ReleaseRejected):
             ledger.releases.prepare(build_id, "a2", "checkpoint")
+
+    def test_a_lapse_holds_through_a_clock_stepped_back(self, ledger: Ledger):
+        """``lapse_lease`` set a deadline a moment ago and fenced nothing: a host clock
+        stepped back made the lease live again, and the attempt's release was accepted
+        (audit B5)."""
+        build_id = _build(ledger)
+        pending = ledger.releases.prepare(build_id, "a1", "checkpoint")
+        staged = [_stage(ledger, pending, "model", b"w")]
+        assert ledger.builds.lapse_lease(build_id, "runner-1")
+        ledger.clock.now -= 2.0
+
+        assert not ledger.builds.open_attempt(
+            build_id, "a1", writable_until=ledger.clock() + 3600, lease_owner="runner-1"
+        )
+        with pytest.raises(ReleaseRejected):
+            ledger.releases.accept(pending.release_id, staged)
 
     def test_a_build_fails_by_attempt_after_its_own_lapse_and_not_after_a_takeover(
         self, ledger: Ledger

@@ -145,10 +145,12 @@ def lease_held(conn: StoreConnection, build_id: str, attempt: str, now: float) -
     """Whether *attempt* is the build's current attempt and may still write.
 
     It may not once the build's lease has lapsed (another runner may reclaim the
-    build) or its write window has closed.
+    build), it was fenced (taken over, or its lease lapsed for good), or its write
+    window has closed.
     """
     row = conn.execute(
-        "SELECT b.state, b.attempt, b.lease_expires_at, a.writable_until FROM artifact_builds b "
+        "SELECT b.state, b.attempt, b.lease_expires_at, a.writable_until, a.fenced_at "
+        "FROM artifact_builds b "
         "LEFT JOIN build_attempts a ON a.build_id = b.build_id AND a.attempt = ? "
         "WHERE b.build_id = ?",
         (attempt, build_id),
@@ -156,6 +158,8 @@ def lease_held(conn: StoreConnection, build_id: str, attempt: str, now: float) -
     if row is None or row["state"] != "building" or row["attempt"] != attempt:
         return False
     if row["lease_expires_at"] is not None and row["lease_expires_at"] < now:
+        return False
+    if row["fenced_at"] is not None:
         return False
     return row["writable_until"] is not None and row["writable_until"] > now
 
@@ -270,7 +274,8 @@ class ReleaseStore:
         """Stage existing ``building`` rows under the release (a build's own target row).
 
         A row created with ``release_id`` needs no attaching. Returns how many rows
-        were attached; a row that is ready or under another release is left alone.
+        were attached; a row that is ready, under another release or another tenant's is
+        left alone.
         Runs under the build's key, so no row lands between an acceptance's check of
         the release's rows and its commit.
 
@@ -289,10 +294,13 @@ class ReleaseStore:
                 raise ValueError(f"release {release_id} is {release.state}")
             attached = 0
             for artifact_id, version in versions:
+                # Only the release's tenant's rows: its acceptance would make another's
+                # current under this tenant's release and references.
                 attached += conn.execute(
                     "UPDATE artifact_versions SET release_id = ? "
-                    "WHERE id = ? AND version = ? AND state = 'building' AND release_id IS NULL",
-                    (release_id, artifact_id, version),
+                    "WHERE id = ? AND version = ? AND state = 'building' AND release_id IS NULL "
+                    "AND COALESCE(tenant, '') = ?",
+                    (release_id, artifact_id, version, release.tenant or ""),
                 ).rowcount
             conn.commit()
             return attached

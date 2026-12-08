@@ -28,7 +28,7 @@ from vestigo.provenance import (
     parse_transform_spec,
 )
 from vestigo.releases import ReleaseStore
-from vestigo.sql_backend import SqlDialect, SqliteDialect
+from vestigo.sql_backend import SqlDialect, SqliteDialect, create_tables
 from vestigo.store import (
     _VERSION_FIELDS,
     ALL_TENANTS,
@@ -42,10 +42,14 @@ from vestigo.store import (
     ImportStagingLost,
     NameStatus,
     StagedVersion,
+    _ancestor_of,
     _deletion_order,
     _Holds,
     attempt_blob_id,
     get_artifact_store,
+    publication_id,
+    publication_key,
+    reject_unsafe_artifact_id,
     reset_artifact_store,
 )
 
@@ -4679,6 +4683,58 @@ class TestUnaddressableIds:
         assert store.import_artifact(_record("y@variant=a", 1, "other"), b"b").ref == (
             "y@variant=a@v=1"
         )
+
+
+def test_no_artifact_id_takes_a_lock_key_of_the_ledger_s_own(tmp_path, monkeypatch):
+    """An id spelling one (``__gc__``) took, on Postgres, the lock its writer already
+    held, the sweep's shared, and two such writers deadlocked (audit B4)."""
+    keys: list[str] = []
+    for method in ("begin_write", "share_write"):
+        original = getattr(SqliteDialect, method)
+
+        def recording(self, conn, key, original=original):
+            keys.append(key)
+            return original(self, conn, key)
+
+        monkeypatch.setattr(SqliteDialect, method, recording)
+    store = ArtifactStore(tmp_path / "ledger")
+    builds = BuildStore(store.db_path, dialect=store.dialect)
+    try:
+        create_tables(store.dialect, "consumer_table", "CREATE TABLE consumer_table (x INTEGER)")
+        version = store.create_artifact("model", "prov")
+        store.write_blob("model", version, b"bytes")
+        store.finalize_artifact("model", version, "{}", None, 5)
+        store.set_alias("m", "prod", "model", version)
+        source = tmp_path / "upload"
+        source.write_bytes(b"bytes")
+        digest = hashlib.sha256(b"bytes").hexdigest()
+        store.stage_import_blob(None, digest, source, 5)
+        store.release_staged_import(None, digest)
+        store.garbage_collect(max_idle_days=0)
+    finally:
+        builds.close()
+        store.close()
+
+    own = {key for key in keys if key != "model"}
+    assert own, "no key of the ledger's own was taken"
+    for key in own:
+        with pytest.raises(ValueError):
+            reject_unsafe_artifact_id(key)
+
+
+def test_a_publication_id_is_64_hex_digits_and_nothing_after():
+    """``$`` matched before a final newline, so such a string was taken as a stored id
+    and looked up unhashed."""
+    token = "a" * 64 + "\n"
+
+    assert publication_key(token) == publication_id(token)
+
+
+@pytest.mark.parametrize("version", ["²", "٣"])
+def test_a_lineage_version_in_other_digits_names_no_ancestor(version):
+    """``isdigit`` takes both: ``int`` refused the first, raising in every sweep's
+    reachability read, and read the second as a version the store never wrote."""
+    assert _ancestor_of(uris.artifact_uri("x", 1), f"x@v={version}") is None
 
 
 class TestSetDefinitionsCount:

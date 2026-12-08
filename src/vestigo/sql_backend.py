@@ -845,6 +845,16 @@ class PostgresDialect:
         with lease.lock:
             lease.depth -= 1
             if lease.depth > 0:
+                # A nested wrapper began on a transaction holding no write or lock
+                # (_refuse_nesting). One that ends without committing (an idempotent
+                # return, a raise after begin_write) would leave what it took on the
+                # outer's transaction until that ends; only reads of the outer's go.
+                from psycopg.pq import TransactionStatus
+
+                status = lease.raw.info.transaction_status
+                if lease.dirty or status == TransactionStatus.INERROR:
+                    lease.raw.rollback()
+                    lease.dirty = False
                 return
 
         raw = lease.raw
@@ -993,7 +1003,7 @@ def create_tables(dialect: SqlDialect, table: str, ddl: str) -> None:
     try:
         if dialect.schema_exists(conn, table):
             return
-        dialect.begin_write(conn, f"__{table}_schema__")
+        dialect.begin_write(conn, f"vestigo/schema/{table}")
         # Another process may have created it while this one waited for the lock.
         if not dialect.schema_exists(conn, table):
             dialect.execute_ddl(conn, ddl)
