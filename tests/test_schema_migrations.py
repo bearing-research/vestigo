@@ -82,6 +82,7 @@ class TestExistingDatabase:
         # Rewind it to what a pre-migration database looked like.
         conn = sqlite3.connect(db_path)
         conn.execute("DROP TABLE schema_version")
+        conn.execute("DROP INDEX idx_versions_content")
         conn.execute("ALTER TABLE artifact_versions DROP COLUMN content_sha256")
         conn.commit()
         conn.close()
@@ -118,6 +119,7 @@ class TestExistingDatabase:
 
         conn = sqlite3.connect(store.db_path)
         conn.execute("DROP TABLE schema_version")
+        conn.execute("DROP INDEX idx_versions_content")
         conn.execute("ALTER TABLE artifact_versions DROP COLUMN content_sha256")
         conn.commit()
         conn.close()
@@ -286,6 +288,7 @@ _MIGRATED_COLUMNS = {
         "definition_id",
         "release_id",
         "computation_key",
+        "blob_of",
     ],
     "artifact_publications": ["authors", "external_ids"],
 }
@@ -295,6 +298,8 @@ _MIGRATED_INDEXES = [
     "idx_versions_computation",
     "idx_publications_active",
     "idx_versions_superseded_by",
+    "idx_versions_blob_of",
+    "idx_versions_content",
     "idx_names_version",
     "idx_aliases_version",
     "idx_pending_version",

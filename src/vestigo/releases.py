@@ -344,7 +344,8 @@ class ReleaseStore:
                 bytes are missing or the wrong size, or a row staged under the
                 release is not in *staged*.
             OperationFailed: an operation's condition did not hold.
-            ValueError: the release does not exist or is settled another way.
+            ValueError: the release does not exist or is settled another way, or *staged*
+                names an output twice.
         """
         conn = self._connect()
         try:
@@ -397,7 +398,7 @@ class ReleaseStore:
                 # Version rows before the audit lock an audited operation takes, as the
                 # store orders them: a hit holding a holder's row while it waits for that
                 # lock would otherwise deadlock with this supersede of the holder.
-                self._artifacts._promote_staged(conn, list(staged), now)
+                unread = self._artifacts._promote_staged(conn, list(staged), now)
                 if release.kind == "final":
                     target = one(
                         conn.execute(
@@ -449,6 +450,8 @@ class ReleaseStore:
                     (now, release_id),
                 )
                 conn.commit()
+                # Only once committed: an output reading another's equal bytes needs none.
+                self._artifacts._drop_unread(unread)
             except OperationFailed:
                 conn.rollback()
                 raise

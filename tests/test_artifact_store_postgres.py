@@ -485,6 +485,7 @@ class TestASweepBatchHoldsOffHoldWriters:
         "set_name",
         "find_ready_and_set_name",
         "finalize_artifact",
+        "finalize_canonical_together",
         "set_alias",
         "request_alias_change",
         "approve_alias_change",
@@ -536,6 +537,9 @@ class TestASweepBatchHoldsOffHoldWriters:
             "find_ready_and_set_name": lambda: store.find_ready_and_set_name("prov-v", "n"),
             "finalize_artifact": lambda: store.finalize_artifact(
                 "b", building, "{}", row_count=0, byte_size=5
+            ),
+            "finalize_canonical_together": lambda: store.finalize_canonical_together(
+                [StagedVersion("b", building, "{}", 0, 5, hashlib.sha256(b"other").hexdigest())]
             ),
             "set_alias": lambda: store.set_alias("m", "prod", "v", version),
             "request_alias_change": lambda: store.request_alias_change(
@@ -815,7 +819,8 @@ class TestGarbageCollection:
     @staticmethod
     def _ready(store, artifact_id: str, provenance: str, *, minted: bool = False) -> int:
         version = store.create_artifact(artifact_id, provenance, _spec(), minted=minted)
-        store.write_blob(artifact_id, version, b"bytes")
+        # Distinct bytes, so no two versions share a blob.
+        store.write_blob(artifact_id, version, f"{artifact_id}-{version}".encode())
         store.finalize_artifact(artifact_id, version, "{}", row_count=0, byte_size=100)
         return version
 
@@ -2458,7 +2463,7 @@ class TestProvenanceRaces:
                 return cursor
 
         def paused(conn, staged, now):
-            original(PausedAfterFirstPromote(conn), staged, now)
+            return original(PausedAfterFirstPromote(conn), staged, now)
 
         monkeypatch.setattr(ArtifactStore, "_promote_staged", staticmethod(paused))
 
@@ -2837,3 +2842,50 @@ class TestOneClockForEveryHost:
 
         assert store.sweep_zombie_builds(max_age_seconds=60) == 0
         assert store.get_artifact("art", 1).state == "building"
+
+
+class TestEqualBytesOnPostgres:
+    """A version coming to read another's bytes, against a sweep's batch."""
+
+    def test_outputs_finalized_together_wait_for_a_batch_claiming_what_they_read(
+        self, store, postgres_dsn
+    ):
+        """The batch claims a ready row the promote supersedes, then the row whose bytes
+        the promote reads: had the promote locked that one first, the two would deadlock
+        (review finding 1)."""
+        data = b"shared-bytes"
+        for artifact_id, provenance, held in (("h", "ph", data), ("r", "ps", b"other")):
+            version = store.create_artifact(artifact_id, provenance, _spec())
+            store.write_blob(artifact_id, version, held)
+            store.finalize_artifact(artifact_id, version, "{}", row_count=0, byte_size=len(held))
+        staged_version = store.create_artifact("s", "ps", _spec())
+        store.write_blob("s", staged_version, data)
+        staged = StagedVersion(
+            "s", staged_version, "{}", 0, len(data), hashlib.sha256(data).hexdigest()
+        )
+        errors: list[BaseException] = []
+
+        def write() -> None:
+            try:
+                store.finalize_canonical_together([staged])
+            except BaseException as exc:
+                errors.append(exc)
+
+        node = PostgresDialect(postgres_dsn)
+        batch = node.connect()
+        try:
+            node.begin_write(batch, _SWEEP_KEY)
+            batch.execute("UPDATE artifact_versions SET state = state WHERE id = 'r'")
+            writing = threading.Thread(target=write)
+            writing.start()
+            _until_it_waits(store, writing)
+            batch.execute("UPDATE artifact_versions SET state = state WHERE id = 'h'")
+        finally:
+            batch.rollback()
+            batch.close()
+            node.close()
+        writing.join()
+
+        assert errors == []
+        assert store.read_blob("s", staged_version) == data
+        assert store.get_artifact("r", 1).state == "superseded"

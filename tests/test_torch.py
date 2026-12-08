@@ -4127,7 +4127,9 @@ def test_checkpoints_on_an_object_store_load_back(tmp_path: Path, remote: Remote
         assert _same(trainer.weights(), expected)
         # The bytes are in the bucket, through a client of its own, and nowhere local.
         [model] = [v for v in _outputs(ledger, first, 3) if v.params.get("file") == "model_0.pt"]
-        assert remote.open().blob_exists(model.id, model.version)
+        # Under the key the store reads it by: the uninterrupted run saved the same bytes
+        # first, so this file reads that one's.
+        assert remote.open().blob_exists(*ledger.store._blob_key(model.id, model.version))
         assert not (tmp_path / "ledger" / "blobs").exists()
 
 

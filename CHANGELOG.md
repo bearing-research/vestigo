@@ -5,6 +5,28 @@ All notable changes to vestigo are recorded here. The format follows
 
 ## Unreleased
 
+### Changed
+
+- A version becoming ready (`finalize_artifact`, `finalize_canonical_together`, a
+  release's `accept`) whose `content_sha256` and `byte_size` another version of its
+  tenant already stores (`ready` or `superseded`, not minted) reads those bytes under
+  that one's blob key, recorded in the new `blob_of` column, and its own copy is deleted
+  after the commit (a delete that fails there only orphans bytes). A forced rerun that
+  writes the same bytes again, or two outputs holding one object, store them once; the
+  outputs of one call share among themselves. Nothing else is shared: each version
+  keeps its own lineage, retention and last use, and the bytes go with the last
+  version reading them, a delete or a sweep deciding with every such version locked.
+  `stats`, `get_usage` and `garbage_collect` count each blob key once, and the byte
+  cap evicts the versions reading one key together. Migration 23 adds `blob_of` and
+  the indexes `idx_versions_blob_of` and `idx_versions_content`. (#PRNUM)
+- `finalize_canonical_together` holds sweeps off before its first lock, as every other
+  writer that locks a version does: on Postgres it could deadlock with a sweep's batch.
+  It and a release's `accept` refuse an output staged twice with `ValueError`. (#PRNUM)
+- `import_artifact` hashes the bytes it writes and refuses ones whose digest differs
+  from the record's `content_sha256` (`ValueError`), and records the digest of a file
+  it imports with none. A no-op import rewrites a lost blob only with bytes matching
+  the stored version's digest. (#PRNUM)
+
 ### Fixed
 
 - A version a duplicate build overtook, whose canonical is deleted, gets its copy of the

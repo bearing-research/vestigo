@@ -1823,3 +1823,73 @@ class TestCheckpointRetention:
         # Only the current attempt's origin is spared: a fenced attempt releases nothing.
         _resume(ledger, build_id, "a3", from_release=third.release.release_id)
         assert ledger.releases.collectable_checkpoints() == rows(first, second)
+
+
+class TestEqualBytesInARelease:
+    """An accepted output whose bytes another version stores reads them there
+    (``blob_of``), and its own are deleted once the release commits."""
+
+    @staticmethod
+    def _reads(ledger: Ledger, artifact_id: str, version: int) -> tuple[str | None, bool]:
+        """The blob key the version reads, and whether bytes sit under its own key."""
+        conn = ledger.store._get_connection()
+        try:
+            row = conn.execute(
+                "SELECT blob_of FROM artifact_versions WHERE id = ? AND version = ?",
+                (artifact_id, version),
+            ).fetchone()
+        finally:
+            conn.close()
+        return row["blob_of"], ledger.store.blob_store.blob_exists(artifact_id, version)
+
+    @staticmethod
+    def _output(ledger: Ledger, release, name: str, data: bytes) -> StagedVersion:
+        artifact_id = f"{release.build_id}-{name}"
+        version = ledger.store.create_artifact(
+            artifact_id,
+            checkpoint_output_key(PARENT, release.build_id, release.sequence, name),
+            SPEC,
+            computation_key=PARENT,
+            release_id=release.release_id,
+        )
+        ledger.store.write_blob(artifact_id, version, data)
+        return _staged_row(artifact_id, version, data)
+
+    def test_two_outputs_with_one_object_store_it_once(self, ledger: Ledger):
+        release = ledger.releases.prepare(_build(ledger), "a1", "checkpoint")
+        data = b"one model kept as two variables"
+        staged = [self._output(ledger, release, name, data) for name in ("grid", "best")]
+
+        bundle = ledger.releases.accept(release.release_id, staged)
+
+        reads = {(v.id, v.version): self._reads(ledger, v.id, v.version) for v in bundle.outputs}
+        [holder] = [key for key, (blob_of, _) in reads.items() if blob_of is None]
+        for key, (blob_of, own_bytes) in reads.items():
+            if key != holder:
+                assert (blob_of, own_bytes) == (f"{holder[0]}@v={holder[1]}", False)
+            assert ledger.store.read_blob(*key) == data
+        assert reads[holder][1]
+        assert {v.state for v in bundle.outputs} == {"ready"}
+
+    def test_an_output_reads_a_version_stored_before_its_release(self, ledger: Ledger):
+        data = b"weights nobody changed"
+        _value(ledger, "earlier", "prov-earlier", data)
+        release = ledger.releases.prepare(_build(ledger), "a1", "checkpoint")
+        staged = self._output(ledger, release, "model", data)
+
+        ledger.releases.accept(release.release_id, [staged])
+
+        assert self._reads(ledger, staged.artifact_id, staged.version) == ("earlier@v=1", False)
+        assert ledger.store.read_blob(staged.artifact_id, staged.version) == data
+
+    def test_an_output_staged_twice_is_refused(self, ledger: Ledger):
+        """Else it would read its own bytes and delete them (review finding 5)."""
+        release = ledger.releases.prepare(_build(ledger), "a1", "checkpoint")
+        data = b"one output"
+        staged = self._output(ledger, release, "model", data)
+
+        with pytest.raises(ValueError, match="staged twice"):
+            ledger.releases.accept(release.release_id, [staged, staged])
+
+        assert _state(ledger, staged) == "building"
+        assert ledger.store.blob_store.blob_exists(staged.artifact_id, staged.version)

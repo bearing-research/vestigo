@@ -100,6 +100,18 @@ if hit is None:
   that long.
 - **When two ids finalize the same key,** the later one is marked `superseded`: it
   reads the first one's bytes and keeps its own id and version.
+- **Equal bytes are stored once.** A version becoming `ready` (`finalize_artifact`,
+  `finalize_canonical_together`, a release's acceptance) whose bytes, by `content_sha256`
+  and `byte_size`, another version of its tenant already stores (a non-minted `ready` or
+  `superseded` one) reads them under that one's blob key, and its own copy is deleted
+  after the commit; outputs of one call share among themselves too. A forced rerun and
+  two outputs holding one object cost no second copy. Nothing else is shared: each
+  version keeps its own lineage, retention and last use, and keeps no other version
+  alive. The bytes go with the last version reading them, whichever it is, so the key
+  outlives the version that first stored it. `stats`, `get_usage` and
+  `garbage_collect` count each key's bytes once. A `content_sha256` passed to a
+  finalize is trusted as the bytes' digest; `import_artifact` hashes the bytes it
+  writes and refuses ones that differ from the record's.
 - **Ids** may not contain `/`, `\` or `@v=`, be `..`, or end in `~` and 16 to 64
   lowercase hex digits (the blob key of another id's build attempt): `create_artifact`
   raises `ValueError`. Prefix filters (`list_versions_by_id_prefix`, `exclude_id_prefix`,
@@ -321,7 +333,9 @@ anything used within `min_idle_seconds`. Of the rest, it collects what the polic
 you pass select:
 
 - `max_idle_days`: versions idle that long;
-- `max_bytes`: the least recently used, down to 80% of the cap;
+- `max_bytes`: the least recently used, down to 80% of the cap. Versions reading one
+  blob key go together, at their newest one's use, since only together do they free
+  its bytes;
 - `keep_superseded`: each id's versions past that many earlier ones;
 - `collectable`: versions you know nothing needs, such as
   `releases.collectable_checkpoints(keep=k)`: every accepted checkpoint except, of
