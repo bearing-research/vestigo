@@ -3321,6 +3321,7 @@ class ArtifactStore:
         gone = self.blob_store.sync_blobs([(s.artifact_id, s.version) for s in staged])
         if gone:
             raise _no_bytes_error(*gone[0])
+        verified = self._verified_sharing([(s, (s.artifact_id, s.version)) for s in staged])
         # Retried: a keyed advisory lock only serializes writers sharing an artifact id, so a
         # writer under another id can commit a ready row with our provenance between our
         # supersede and our promote, and the uniqueness index rejects us.
@@ -3332,7 +3333,7 @@ class ArtifactStore:
                 self._hold_off_sweeps(conn)
                 self._dialect.begin_write(conn, staged[0].artifact_id)
                 self._promote_staged(conn, staged, time.time())
-                unread = self._share_equal_bytes(conn, staged)
+                unread = self._share_equal_bytes(conn, staged, verified)
                 conn.commit()
                 break
             except self._dialect.integrity_error:
@@ -3404,12 +3405,16 @@ class ArtifactStore:
             )
 
     def _share_equal_bytes(
-        self, conn: StoreConnection, staged: Sequence[StagedVersion]
+        self,
+        conn: StoreConnection,
+        staged: Sequence[StagedVersion],
+        verified: Mapping[tuple[str, int], Collection[str]],
     ) -> list[tuple[str, int]]:
         """Point each of *staged*, made ready on the caller's transaction, at another
         version of its tenant storing its bytes (``blob_of``), an earlier one of *staged*
         included; return the blob keys they no longer read, for the caller to delete once
-        it has committed.
+        it has committed. Only at a key :meth:`_verified_sharing` hashed for it, in
+        *verified*; any other keeps its own bytes.
 
         After the caller's last wait on a version row or index entry (_lock_sharing): it
         takes only a holder's share lock, without waiting, and writes rows the caller's
@@ -3432,7 +3437,9 @@ class ArtifactStore:
             shared = self._equal_bytes(
                 conn, row["tenant"], item.content_sha256, item.byte_size, keys[at:]
             )
-            if shared is None or not self._lock_sharing(conn, *shared):
+            if shared is None or shared[1] not in verified.get(key, ()):
+                continue
+            if not self._lock_sharing(conn, *shared):
                 continue
             conn.execute(
                 "UPDATE artifact_versions SET blob_of = ? WHERE id = ? AND version = ?",
@@ -3557,6 +3564,35 @@ class ArtifactStore:
 
             digest = content_sha256
             checked = False
+
+            def _finalized_since() -> bool:
+                found = conn.execute(
+                    "SELECT state FROM artifact_versions WHERE id = ? AND version = ?",
+                    (artifact_id, version),
+                ).fetchone()
+                return found is not None and found["state"] != "building"
+
+            def _answer_as_a_retry() -> ArtifactVersion | None:
+                # Another process finalized it, perhaps into a pointer: answer as a retry
+                # would, the canonical named. A row never returns to building, so the retry
+                # does not come back here.
+                conn.rollback()
+                if fence is not None:
+                    raise BuildLeaseLost(
+                        f"{artifact_id}@v={version} was finalized by another attempt"
+                    )
+                return self.finalize_and_set_name(
+                    artifact_id,
+                    version,
+                    schema_json,
+                    row_count,
+                    byte_size,
+                    name,
+                    tenant,
+                    content_sha256=digest,
+                    blob_attempt=blob_attempt,
+                )
+
             for attempt in range(_CANONICAL_PROMOTE_ATTEMPTS):
                 # Two builds with the same (tenant, provenance_hash) can complete at once.
                 existing = self.find_by_provenance(provenance_hash, tenant=artifact_tenant)
@@ -3591,20 +3627,31 @@ class ArtifactStore:
                     # Resolved once, so the bytes synced are the bytes checked: a pointer
                     # another process wrote reads its canonical's.
                     blob_key = self._blob_key(artifact_id, version, blob_attempt)
+                    computed = digest is None
                     if digest is None:
                         # Recorded here, not at write time: every write path (bytes, streamed
                         # writer, file, import) arrives here, and this is the moment the bytes
                         # become final.
                         digest = self._streamed_digest(*blob_key)
-                        if digest is None:
-                            raise _no_bytes_error(artifact_id, version)
-                    elif not self.blob_store.blob_exists(*blob_key):
+                        stored = digest is not None
+                    else:
                         # The caller's digest is no proof the bytes landed: a lost upload or a
                         # crashed writer would leave a ready row a cache hit serves with nothing.
-                        raise _no_bytes_error(artifact_id, version)
+                        stored = self.blob_store.blob_exists(*blob_key)
                     # Flushed whoever wrote them: an adopt with durable=False may not have.
-                    if self.blob_store.sync_blobs([blob_key]):
+                    if not stored or self.blob_store.sync_blobs([blob_key]):
+                        # Another request under the same attempt may have finalized it since
+                        # the first look and, sharing, dropped the bytes this one would check.
+                        if _finalized_since():
+                            return _answer_as_a_retry()
                         raise _no_bytes_error(artifact_id, version)
+                    assert digest is not None  # stored, so hashed above or the caller's
+                    own = StagedVersion(
+                        artifact_id, version, schema_json, row_count, byte_size, digest
+                    )
+                    verified = self._verified_sharing(
+                        [(own, blob_key)], {blob_key: digest} if computed else None
+                    )
                 checked = True
 
                 self._hold_off_sweeps(conn)
@@ -3644,33 +3691,11 @@ class ArtifactStore:
                         ),
                     )
                     if cursor.rowcount == 0:
-                        # Another process finalized it, perhaps into a pointer: answer as a
-                        # retry would, the canonical named. A row never returns to
-                        # building, so the retry does not come back here.
-                        conn.rollback()
-                        if fence is not None:
-                            raise BuildLeaseLost(
-                                f"{artifact_id}@v={version} was finalized by another attempt"
-                            )
-                        return self.finalize_and_set_name(
-                            artifact_id,
-                            version,
-                            schema_json,
-                            row_count,
-                            byte_size,
-                            name,
-                            tenant,
-                            content_sha256=digest,
-                            blob_attempt=blob_attempt,
-                        )
+                        return _answer_as_a_retry()
 
                     # Bytes another version already stores are read there, not kept twice;
                     # after the UPDATE above, which may wait (_lock_sharing).
-                    assert digest is not None  # set by the check above, or the caller
-                    own = StagedVersion(
-                        artifact_id, version, schema_json, row_count, byte_size, digest
-                    )
-                    unread = self._share_equal_bytes(conn, [own])
+                    unread = self._share_equal_bytes(conn, [own], verified)
                     if name:
                         self._set_name_in_connection(conn, name, artifact_id, version, tenant)
 
@@ -3697,6 +3722,68 @@ class ArtifactStore:
             (artifact_id, version),
         )
         return cursor.rowcount == 1
+
+    def _verified_sharing(
+        self,
+        outputs: Sequence[tuple[StagedVersion, tuple[str, int]]],
+        known: Mapping[tuple[str, int], str] | None = None,
+    ) -> dict[tuple[str, int], set[str]]:
+        """For each output (a version to make ready, and the blob key its own bytes are
+        under) that has bytes to share, the keys it may read in place of its own: those
+        whose bytes hash to its digest, its own having hashed to it too. ``known`` holds
+        digests the caller already computed of a key's bytes.
+
+        Hashed rather than trusted: a recorded digest is the writer's word, and a key may
+        have lost or changed its bytes since, so sharing on the record alone could drop
+        the only good copy. Read before the caller's transaction, holding no lock; only
+        when there is something to share, so an output with nothing equal reads nothing.
+        """
+        digests: dict[tuple[str, int], str | None] = dict(known or {})
+
+        def digest_of(key: tuple[str, int]) -> str | None:
+            if key not in digests:
+                digests[key] = self._streamed_digest(*key)
+            return digests[key]
+
+        verified: dict[tuple[str, int], set[str]] = {}
+        # In _share_equal_bytes' order: an output may read an earlier one's bytes.
+        ordered = sorted(outputs, key=lambda output: (output[0].artifact_id, output[0].version))
+        earlier: list[tuple[str | None, StagedVersion, tuple[str, int]]] = []
+        conn = self._get_connection()
+        try:
+            for item, own in ordered:
+                row = conn.execute(
+                    "SELECT tenant FROM artifact_versions WHERE id = ? AND version = ?",
+                    (item.artifact_id, item.version),
+                ).fetchone()
+                if row is None or not item.content_sha256:
+                    continue
+                tenant = row["tenant"] or None
+                candidates = [
+                    other_own
+                    for other_tenant, other, other_own in earlier
+                    if other_tenant == tenant
+                    and (other.content_sha256, other.byte_size)
+                    == (item.content_sha256, item.byte_size)
+                ]
+                earlier.append((tenant, item, own))
+                holder = self._equal_bytes(
+                    conn,
+                    tenant,
+                    item.content_sha256,
+                    item.byte_size,
+                    [(item.artifact_id, item.version)],
+                )
+                if holder is not None:
+                    candidates.append(_split_ref(holder[1]))
+                if not candidates or digest_of(own) != item.content_sha256:
+                    continue
+                verified[(item.artifact_id, item.version)] = {
+                    _key_ref(key) for key in candidates if digest_of(key) == item.content_sha256
+                }
+        finally:
+            conn.close()
+        return verified
 
     @staticmethod
     def _equal_bytes(

@@ -16,7 +16,7 @@ The package exports nothing at its top level; a consumer imports each module.
   `finalize_canonical_together` for the `StagedVersion` records (a `building`
   version whose bytes are written) that a release's `accept` also takes. A version
   that either one makes ready reads the bytes of another version of its tenant with
-  the same digest and size, and keeps no copy;
+  the same digest and size, once both copies hash to that digest, and keeps no copy;
   `promote_version`, which makes a copy of an earlier version the id's latest, and
   `stage_promotion`, the same copy left `building` under `release_id=` for a
   release to make current with the rest of its outputs;

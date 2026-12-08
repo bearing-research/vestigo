@@ -109,9 +109,12 @@ if hit is None:
   version keeps its own lineage, retention and last use, and keeps no other version
   alive. The bytes go with the last version reading them, whichever it is, so the key
   outlives the version that first stored it. `stats`, `get_usage` and
-  `garbage_collect` count each key's bytes once. A `content_sha256` passed to a
-  finalize is trusted as the bytes' digest; `import_artifact` hashes the bytes it
-  writes and refuses ones that differ from the record's. Stored again, not shared:
+  `garbage_collect` count each key's bytes once. A match is checked, not trusted: the
+  store hashes the version's own bytes and the holder's before sharing, so a holder
+  whose bytes are gone or changed, or a version whose bytes differ from the
+  `content_sha256` its finalize was given, keeps its own copy (a version with nothing
+  equal is hashed no more than before). `import_artifact` hashes the bytes it writes
+  and refuses ones that differ from the record's. Stored again, not shared:
   an import's bytes, a minted id's, another tenant's, a version with no digest, bytes
   under a build attempt's key (its signed upload URL may write it until its window
   closes, which the store cannot see), the copy a pointer gets when its canonical is
