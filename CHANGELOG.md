@@ -14,7 +14,7 @@ All notable changes to vestigo are recorded here. The format follows
   an id's top version), apart from those. Together they never exceed what stays. A
   store left over `max_bytes` with `current_bytes` under it has `recent_bytes` above
   zero unless versions neither counts stay, such as an `exempt` id's, an id's failed
-  top version, or ones no policy chose; the docstring lists them all. (#PRNUM)
+  top version, or ones no policy chose; the docstring lists them all. (#144)
 
 ### Changed
 
