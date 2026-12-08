@@ -24,7 +24,9 @@ The package exports nothing at its top level; a consumer imports each module.
   `ArtifactVersion` record; `ALL_TENANTS` (an `AllTenants`), the whole-store
   reads' default tenant; the results as `TypedDict`s (`AuditEntry`,
   `AliasChange` and `PendingChange`, `RetentionRoot`, `GcResult` with its
-  `CollectedVersion`s, `StoreStats` and `StoreUsage`, `VerifyFinding`);
+  `CollectedVersion`s and its `current_bytes` and `recent_bytes`, which say why a
+  store stays over its cap (what no policy may take, and what only the idle floor
+  kept), `StoreStats` and `StoreUsage`, `VerifyFinding`);
   `get_artifact_store` and `reset_artifact_store` for the process-wide instance.
 - `vestigo.sql_backend`: `SqliteDialect` (the default) and
   `PostgresDialect(dsn)`, passed as `dialect=` to the stores; `SqlDialect` and

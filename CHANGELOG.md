@@ -5,6 +5,14 @@ All notable changes to vestigo are recorded here. The format follows
 
 ## Unreleased
 
+### Added
+
+- `garbage_collect` returns `current_bytes` and `recent_bytes` on every pass, dry runs
+  included, in `store_bytes`' measure: the bytes no policy may take (current values,
+  `spare` ones, and whatever a hold reaches), and the bytes only the `min_idle_seconds`
+  floor kept, apart from those. A caller whose store stays over `max_bytes` can tell
+  current values over the cap from earlier ones still inside the idle window. (#PRNUM)
+
 ### Changed
 
 - A version becoming ready (`finalize_artifact`, `finalize_canonical_together`, a

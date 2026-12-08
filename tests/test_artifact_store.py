@@ -6154,3 +6154,96 @@ class TestEqualBytesAreStoredOnce(_Racing):
         result = store.garbage_collect(collectable=[("x", 1)], collect_latest=True)
 
         assert (result["deleted_count"], result["deleted_bytes"]) == (1, 0)
+
+
+class TestWhyAStoreStaysOverItsCap:
+    """``current_bytes`` and ``recent_bytes``: what no policy may take, and what only
+    the idle floor kept, each blob key once (strata#1831)."""
+
+    @pytest.fixture
+    def store(self, backend_store):
+        return backend_store
+
+    SWEEP = {"max_bytes": 1, "min_idle_seconds": 3600}
+
+    @staticmethod
+    def _sizes(*blobs: bytes) -> int:
+        return sum(len(blob) for blob in blobs)
+
+    def test_current_values_alone_over_the_cap(self, store):
+        """A current value and the earlier version it read stay, whatever their idle time."""
+        up, down = _ipc_bytes(5), _ipc_bytes(7)
+        _stored_once(store, "up", "p-up-1", up)
+        _stored_once(store, "up", "p-up-2", _ipc_bytes(6))
+        _stored_once(store, "down", "p-down", down, input_versions=_READS_UP_1)
+        _used_ago(store, "up", 10_000)
+        _used_ago(store, "down", 10_000)
+
+        result = store.garbage_collect(**self.SWEEP)
+
+        assert result["deleted_count"] == 0
+        assert (
+            result["current_bytes"] == result["store_bytes"] == self._sizes(up, _ipc_bytes(6), down)
+        )
+        assert result["recent_bytes"] == 0
+
+    def test_earlier_versions_inside_the_idle_window_over_the_cap(self, store):
+        early, current = _ipc_bytes(40), _ipc_bytes(1)
+        _stored_once(store, "x", "p-x-1", early)
+        _stored_once(store, "x", "p-x-2", current)
+
+        result = store.garbage_collect(max_bytes=len(early), min_idle_seconds=3600)
+
+        assert result["deleted_count"] == 0
+        assert (result["current_bytes"], result["recent_bytes"]) == (len(current), len(early))
+        assert result["current_bytes"] <= len(early) < result["store_bytes"]
+
+    def _both(self, store) -> None:
+        """x@1 idle (the cap takes it), x@2 recently used, x@3 and y@1 current."""
+        for version, rows in ((1, 20), (2, 30), (3, 4)):
+            _stored_once(store, "x", f"p-x-{version}", _ipc_bytes(rows))
+        _stored_once(store, "y", "p-y", _ipc_bytes(5))
+        _used_ago(store, "x", 10_000, version=1)
+        _used_ago(store, "x", 10_000, version=3)
+        _used_ago(store, "y", 10_000)
+
+    def test_both(self, store):
+        self._both(store)
+
+        result = store.garbage_collect(**self.SWEEP)
+
+        assert store.get_artifact("x", 1) is None
+        assert result["deleted_bytes"] == len(_ipc_bytes(20))
+        assert result["current_bytes"] == self._sizes(_ipc_bytes(4), _ipc_bytes(5))
+        assert result["recent_bytes"] == len(_ipc_bytes(30))
+
+    def test_a_shared_key_is_counted_once(self, store):
+        """p@1 and q@1 read one key; r@1 reads the key of q@2, a current value."""
+        shared, other = _ipc_bytes(20), _ipc_bytes(30)
+        _stored_once(store, "p", "p-p-1", shared)
+        _stored_once(store, "q", "p-q-1", shared)
+        _stored_once(store, "r", "p-r-1", other)
+        _stored_once(store, "p", "p-p-2", _ipc_bytes(2))
+        _stored_once(store, "q", "p-q-2", other)
+        _stored_once(store, "r", "p-r-2", _ipc_bytes(3))
+        for artifact_id in "pqr":
+            _used_ago(store, artifact_id, 10_000, version=2)
+        assert _reads(store, "q", 1)[2] == "p@v=1"
+        assert _reads(store, "q", 2)[2] == "r@v=1"
+
+        result = store.garbage_collect(**self.SWEEP)
+
+        assert result["deleted_count"] == 0
+        assert result["current_bytes"] == self._sizes(_ipc_bytes(2), other, _ipc_bytes(3))
+        assert result["recent_bytes"] == len(shared)
+        assert result["current_bytes"] + result["recent_bytes"] == result["store_bytes"]
+
+    def test_a_dry_run_says_what_the_sweep_finds(self, store):
+        self._both(store)
+
+        planned = store.garbage_collect(dry_run=True, **self.SWEEP)
+        swept = store.garbage_collect(**self.SWEEP)
+
+        fields = ("store_bytes", "deleted_bytes", "current_bytes", "recent_bytes")
+        assert [planned[f] for f in fields] == [swept[f] for f in fields]
+        assert (planned["dry_run"], swept["dry_run"]) == (True, False)
