@@ -52,6 +52,8 @@ All notable changes to vestigo are recorded here. The format follows
   from the record's `content_sha256` (`ValueError`), and records the digest of a file
   it imports with none. A no-op import rewrites a lost blob only with bytes matching
   the stored version's digest, or any bytes when it records none (`''` or NULL). (#143)
+- The byte cap keeps the versions reading a key that a version made ready since the
+  sweep's selection reads too: taking them would free nothing. (#PR)
 
 ### Fixed
 
@@ -61,6 +63,18 @@ All notable changes to vestigo are recorded here. The format follows
   the version with no bytes. A delete that refuses, or loses its row to another, deletes
   the copies it made, and a sweep frees the key the version holds as it claims it, not
   as it selected it, so a copy made between the two goes with it. (#143)
+- `set_tag`, `delete_tag`, `set_definitions` and `retire_ready` hold sweeps off before
+  their first lock, as every writer that locks a version row does: on Postgres each
+  could deadlock with a sweep's batch. `set_definitions` updates its versions in sorted
+  order. (#PR)
+- A sweep's selection counts a requirement of a failed version, as its claim does: a dry
+  run named the failed version, and the versions the gap rule kept with it, which the
+  sweep then kept, pass after pass. (#PR)
+- The byte cap goes on past what its gap, pointer, folder and shared-key rules keep back
+  to the next least recently used version. It stopped once it had counted enough, so a
+  store could stay over `max_bytes` pass after pass with idle versions nothing held. (#PR)
+- A sweep that raises in a later batch deletes the bytes of the batches it committed
+  before raising; their rows were gone, so no later sweep could find them. (#PR)
 
 ## 0.9.1 - 2026-12-06
 

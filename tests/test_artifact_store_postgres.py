@@ -481,6 +481,11 @@ class TestASweepBatchHoldsOffHoldWriters:
         "apply",
         "delete_artifact",
         "cleanup_failed",
+        # Not hold writers: they lock version or tag rows a claim locks (audit G1).
+        "set_definitions",
+        "set_tag",
+        "delete_tag",
+        "retire_ready",
     )
 
     @pytest.mark.parametrize("writer", WRITERS)
@@ -506,6 +511,7 @@ class TestASweepBatchHoldsOffHoldWriters:
         if writer == "cleanup_failed":
             store.fail_artifact("failed", store.create_artifact("failed", "prov-f", _spec()))
         cached = replace(record, id="cached", provenance_hash="p3")
+        [node_of_v] = store.graph.put_batch([NodeSpec("test/node", b"payload")])
         if writer == "import_artifact_lineage":
             store.import_artifact(cached, b"bytes")  # as the team cache writes it, no inputs
         lineage = json.dumps({artifact_uri("v", version): f"v@v={version}"})
@@ -538,6 +544,10 @@ class TestASweepBatchHoldsOffHoldWriters:
             "apply": lambda: releases.apply("b1", "a1", [event]),
             "delete_artifact": lambda: store.delete_artifact("v", version),
             "cleanup_failed": lambda: store.cleanup_failed(max_age_seconds=-10),
+            "set_definitions": lambda: store.set_definitions({("v", version): node_of_v}),
+            "set_tag": lambda: store.set_tag("v", version, "stage", "prod"),
+            "delete_tag": lambda: store.delete_tag("v", version, "stage"),
+            "retire_ready": lambda: store.retire_ready("v", version),
         }
         errors: list[BaseException] = []
 
