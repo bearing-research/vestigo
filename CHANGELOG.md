@@ -94,6 +94,16 @@ All notable changes to vestigo are recorded here. The format follows
 - A publication id and a minted id are matched whole, and a lineage edge's version only
   as the store writes it, ASCII digits with no leading zero: `x@v=²` raised in every
   sweep's reachability read. (#149)
+- `Remote("s3://bucket")`, a bucket with no key and no trailing slash, is refused at
+  construction: pinned as one object, it was listed as the whole bucket, and `run`
+  failed with an unpack error. The whole bucket is `s3://bucket/`. (#145)
+- A run whose ranks do not all sign does not open: a rank given only `verify_key`
+  while rank 0 signed passed the rank agreement, and every save then failed on every
+  rank. (#145)
+- A graph domain, CGD1 port name or link relation with a trailing newline is refused:
+  `$` matched before it, and the name hashed to another node id. (#145)
+- An artifact URI's version is ASCII digits with no leading zero, so one string names
+  one version: `@v=007` and other scripts' digits parsed as a version. (#145)
 
 ## 0.9.1 - 2026-12-06
 
