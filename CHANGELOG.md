@@ -5,6 +5,17 @@ All notable changes to vestigo are recorded here. The format follows
 
 ## Unreleased
 
+### Added
+
+- `garbage_collect` returns `current_bytes` and `recent_bytes` on every pass, dry runs
+  included, in `store_bytes`' measure: the bytes no policy may take (current values,
+  `spare` ones, and whatever a hold reaches), and the bytes the `min_idle_seconds`
+  floor kept, with what those versions keep (a pointer's canonical, a folder's files,
+  an id's top version), apart from those. Together they never exceed what stays. A
+  store left over `max_bytes` with `current_bytes` under it has `recent_bytes` above
+  zero unless versions neither counts stay, such as an `exempt` id's, an id's failed
+  top version, or ones no policy chose; the docstring lists them all. (#144)
+
 ### Changed
 
 - A version becoming ready (`finalize_artifact`, `finalize_canonical_together`, a

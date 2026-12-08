@@ -610,6 +610,10 @@ class GcResult(TypedDict):
     deleted_count: int
     deleted_bytes: int
     store_bytes: int
+    # Why a store stays over a cap: bytes left that no policy may take (current values
+    # and what they hold), and bytes the min_idle_seconds floor kept, with what those keep.
+    current_bytes: int
+    recent_bytes: int
     dry_run: bool
     collected: NotRequired[list[CollectedVersion]]  # with dry_run only
 
@@ -6528,7 +6532,29 @@ class ArtifactStore:
         Holds are walked over the whole store either way. Returns ``deleted_count``,
         ``deleted_bytes`` (of the blobs deleted; a dry run's, of those it would free),
         ``store_bytes`` before the pass and, with ``dry_run``, the chosen versions under
-        ``collected``.
+        ``collected``. Two more say why a store stays over ``max_bytes``, in the same
+        measure (a key's bytes once, within ``tenant``), filled on every pass as the
+        selection saw the store:
+
+        - ``current_bytes``: the versions no policy may take: the current values unless
+          ``collect_latest``, the ``spare`` ones, and every version a hold reaches
+          (names, aliases, publications, roots, running builds, and what each requires
+          or reads).
+        - ``recent_bytes``: the versions only the ``min_idle_seconds`` floor kept (an
+          ``exempt`` id's aside, which only ``collectable`` takes), and what those keep
+          by the sweep's rules: a pointer its canonical, a manifest its files, a lower
+          version its id's top, a reader its key's other readers; keys
+          ``current_bytes`` counts aside.
+
+        The two count disjoint keys of versions that stay, so ``current_bytes +
+        recent_bytes <= store_bytes - deleted_bytes``. The rest is read only by
+        versions neither counts: an ``exempt`` id's, an id's failed top version (spared
+        as its current value, held by nothing), an id's top above a version a hold
+        keeps, what those keep, a version used since the selection (a real pass), and
+        versions no policy chose (with no cap, or one that met its target before its
+        rules kept back part of what it took). So a pass leaving the store over
+        ``max_bytes`` with ``current_bytes`` at or under it has ``recent_bytes > 0``
+        unless versions of those kinds stay.
         """
         now = time.time()
         conn = self._get_connection()
@@ -6546,7 +6572,6 @@ class ArtifactStore:
                 WHERE an.name IS NULL
                   AND aa.alias IS NULL
                   AND av.state IN ('ready', 'superseded', 'failed')
-                  AND {used} <= ?
             """
             # Without the current-value rule below, for the ``collectable`` versions.
             any_value = query
@@ -6579,7 +6604,8 @@ class ArtifactStore:
             # The recorded last use can trail the real one by up to
             # _USE_RESOLUTION_SECONDS, so a floor honours that lag too.
             floor = min_idle_seconds + _USE_RESOLUTION_SECONDS if min_idle_seconds else 0.0
-            params: list[float | str] = [now - floor]
+            idle_since = now - floor
+            params: list[float | str] = []
             filters = ""
             if tenant is not None:
                 filters += f" AND {_in_tenant('av.tenant', include_tenantless)}"
@@ -6589,13 +6615,20 @@ class ArtifactStore:
             filters += f" ORDER BY {used} ASC, av.id ASC, av.version ASC"
 
             # An exempt id's versions go only as ``collectable``, which ``any_rows`` offers.
-            rows = [
-                row
-                for row in conn.execute(query + filters, params).fetchall()
-                if not (exempt and exempt(row["id"]))
-            ]
+            # The floor applied here, not in SQL: what it keeps is ``recent_bytes``.
+            rows: list[StoreRow] = []
+            recent: list[StoreRow] = []
+            for row in conn.execute(query + filters, params).fetchall():
+                if not (exempt and exempt(row["id"])):
+                    (rows if row["used"] <= idle_since else recent).append(row)
             wanted = set(collectable)
-            any_rows = conn.execute(any_value + filters, params).fetchall() if wanted else []
+            any_rows: list[StoreRow] = []
+            if wanted:
+                for row in conn.execute(any_value + filters, params).fetchall():
+                    if row["used"] <= idle_since:
+                        any_rows.append(row)
+                    elif (row["id"], row["version"]) in wanted:
+                        recent.append(row)
             # Measured over what the sweep may collect: a tenant's cap is on
             # its own share, or one tenant's sweep would empty its cache while
             # the others kept the store over the cap.
@@ -6603,17 +6636,26 @@ class ArtifactStore:
             in_scope = ""
             size_params: list[str] = []
             if tenant is not None:
-                in_scope = f" AND {_in_tenant('av.tenant', include_tenantless)}"
+                in_scope = f" WHERE {_in_tenant('av.tenant', include_tenantless)}"
                 size_params.append(tenant)
             size_sql = f"""
-                SELECT COALESCE(SUM(byte_size), 0) FROM (
-                    SELECT {_blob_key_sql("av")} AS blob_key, MAX(av.byte_size) AS byte_size
-                    FROM artifact_versions av
-                    WHERE av.superseded_by IS NULL{in_scope}
-                    GROUP BY blob_key
-                ) stored
+                SELECT av.id, av.version, {_blob_key_sql("av")} AS blob_key, av.byte_size,
+                       av.superseded_by
+                FROM artifact_versions av{in_scope}
             """
-            store_bytes = int(one(conn.execute(size_sql, size_params))[0])
+            # Each version's key, each key's bytes (the store's, and what stays), and each
+            # id's top version, which the gap rule keeps while a lower one stays.
+            key_of: dict[tuple[str, int], str] = {}
+            key_bytes: dict[str, int] = {}
+            tops: dict[str, int] = {}
+            for row in conn.execute(size_sql, size_params).fetchall():
+                tops[row["id"]] = max(row["version"], tops.get(row["id"], 0))
+                if row["superseded_by"]:
+                    continue  # a pointer stores nothing
+                key_of[(row["id"], row["version"])] = row["blob_key"]
+                size = row["byte_size"] or 0
+                key_bytes[row["blob_key"]] = max(size, key_bytes.get(row["blob_key"], 0))
+            store_bytes = sum(key_bytes.values())
             # The versions reading each blob key more than one reads, so the cap counts a
             # key's bytes freed only once every one of them goes.
             shared = self._shared_keys(conn)
@@ -6760,11 +6802,36 @@ class ArtifactStore:
                 if not kept & holds.current and not more:
                     break
 
+            # What stays held, as the selection saw it; and what stays for the floor: each
+            # version it kept, and what those keep by the sweep's own rules (a pointer its
+            # canonical, a manifest its files, a lower version its id's top, a reader its
+            # key's other readers).
+            current_keys = {key_of[key] for key in protected if key in key_of}
+            kept_recently: set[tuple[str, int]] = set()
+            pending = [(row["id"], row["version"]) for row in recent]
+            while pending:
+                node = pending.pop()
+                if node in kept_recently or node in protected or node in chosen:
+                    continue
+                kept_recently.add(node)
+                if node in holds.canonical:
+                    pending.append(holds.canonical[node])
+                pending += folders.get(node, ())
+                if tops.get(node[0], 0) > node[1]:
+                    pending.append((node[0], tops[node[0]]))
+                if node in key_of:
+                    pending += shared.get(key_of[node], ())
+            recent_keys = {key_of[key] for key in kept_recently if key in key_of}
+            current_bytes = sum(key_bytes[key] for key in current_keys)
+            recent_bytes = sum(key_bytes[key] for key in recent_keys - current_keys)
+
             if dry_run:
                 return {
                     "deleted_count": len(chosen),
                     "deleted_bytes": sum(size for _, size in freed(chosen)),
                     "store_bytes": store_bytes,
+                    "current_bytes": current_bytes,
+                    "recent_bytes": recent_bytes,
                     "dry_run": True,
                     "collected": [
                         {
@@ -6898,6 +6965,8 @@ class ArtifactStore:
             "deleted_count": deleted_count,
             "deleted_bytes": deleted_bytes,
             "store_bytes": store_bytes,
+            "current_bytes": current_bytes,
+            "recent_bytes": recent_bytes,
             "dry_run": False,
         }
 
