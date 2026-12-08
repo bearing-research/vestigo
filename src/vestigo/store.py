@@ -224,6 +224,12 @@ def _blob_key_sql(alias: str) -> str:
     )
 
 
+def _unwritable_key_sql(alias: str) -> str:
+    """Whether a row's bytes are under a key no build attempt writes: one it read, or
+    its own plain key. The only keys another version may come to read."""
+    return f"({alias}.blob_of IS NOT NULL OR {alias}.blob_attempt IS NULL)"
+
+
 # A sweep batch holds it exclusively; a writer that can create a hold, shared
 # (``ArtifactStore._hold_off_sweeps``).
 _SWEEP_KEY = "__gc__"
@@ -2507,8 +2513,13 @@ class ArtifactStore:
         """
         if blob is not None and not self.blob_exists(landed.id, landed.version):
             # Under a key other versions may read too (blob_of): only the bytes it records.
+            # A row with no digest ('' or NULL) shares no key, so any bytes repair it.
             recorded = self.get_artifact(landed.id, landed.version)
-            if recorded is None or recorded.content_sha256 in (None, _digest_of(blob)):
+            if (
+                recorded is None
+                or not recorded.content_sha256
+                or recorded.content_sha256 == _digest_of(blob)
+            ):
                 self._write_imported_blob(*self._blob_key(landed.id, landed.version), blob)
             else:
                 logger.warning(
@@ -2930,8 +2941,9 @@ class ArtifactStore:
             self._note_use_if_there(no_op.id, no_op.version)
             return no_op
         if replaced_blob is not None:
-            # What the failed run left; the row now reads the import's bytes.
-            self.blob_store.delete_blob(*replaced_blob)
+            # What the failed run left, unless another version reads it; the row now reads
+            # the import's bytes.
+            self._drop_unread([replaced_blob])
         return ImportedArtifact(record.id, record.version, written=True)
 
     @staticmethod
@@ -3575,7 +3587,7 @@ class ArtifactStore:
                                 conn, name, existing.id, existing.version, tenant
                             )
                         _commit_through_fence(conn, existing.id, existing.version)
-                        self.blob_store.delete_blob(*duplicate_blob)
+                        self._drop_unread([duplicate_blob])
                         return existing
                     # Deleted or retired since the lookup: this version is the answer now.
                     conn.rollback()
@@ -3703,7 +3715,10 @@ class ArtifactStore:
         a copy of its own; ``None`` if there is none, or no digest.
 
         Ready or superseded, never a minted id's or a duplicate's (``superseded_by``),
-        which stores none; the lowest ``(id, version)``.
+        which stores none; the lowest ``(id, version)``. Never bytes under an attempt's
+        key (``blob_attempt``): a build's signed upload URL may write it again until
+        ``build_attempts.writable_until``, which this store cannot see (a build store
+        may keep its own database, and forgets a settled attempt).
         """
         if not content_sha256 or byte_size is None:
             return None
@@ -3713,7 +3728,7 @@ class ArtifactStore:
             FROM artifact_versions av
             WHERE av.content_sha256 = ? AND av.byte_size = ? AND COALESCE(av.tenant, '') = ?
               AND av.state IN ('ready', 'superseded') AND av.minted = 0
-              AND av.superseded_by IS NULL
+              AND av.superseded_by IS NULL AND {_unwritable_key_sql("av")}
             ORDER BY av.id, av.version
             LIMIT 1
             """,
@@ -3724,15 +3739,18 @@ class ArtifactStore:
     @staticmethod
     def _lock_sharing(conn: StoreConnection, holder: tuple[str, int], key: str) -> bool:
         """Lock *holder* until the caller's transaction ends; whether its bytes are still
-        under blob key *key*, so another version may come to read them there.
+        under blob key *key*, one no attempt writes, so another version may come to read
+        them there.
 
-        A delete locks every version of a key before it decides whether the bytes go,
-        so one holding this lock is seen, and one gone is never pointed at.
+        A delete of *holder* waits for this lock, or this finds it gone; a key's bytes
+        go only once no version reads them (``_drop_unread``), which then sees the reader
+        this lock lets in.
         """
         cursor = conn.execute(
             "UPDATE artifact_versions SET last_used_at = last_used_at "
             "WHERE id = ? AND version = ? AND state IN ('ready', 'superseded') "
-            f"AND superseded_by IS NULL AND {_blob_key_sql('artifact_versions')} = ?",
+            f"AND superseded_by IS NULL AND {_unwritable_key_sql('artifact_versions')} "
+            f"AND {_blob_key_sql('artifact_versions')} = ?",
             (*holder, key),
         )
         return cursor.rowcount == 1
@@ -3740,34 +3758,53 @@ class ArtifactStore:
     @staticmethod
     def _sharing(conn: StoreConnection, key: str) -> list[tuple[str, int]]:
         """The versions whose bytes are under blob key *key* (``_key_ref``), sorted: the
-        one that stored them there, unless it went, and each reading them (``blob_of``)."""
+        one that stored them there, unless it went or reads others, and each reading
+        them (``blob_of``).
+
+        One statement, so one snapshot: a reader added since is seen with the reader it
+        locked (``_lock_sharing``), or not at all.
+        """
         blob_id, version = _split_ref(key)
-        versions = [
-            (row["id"], row["version"])
-            for row in conn.execute(
-                "SELECT id, version FROM artifact_versions WHERE blob_of = ?", (key,)
-            ).fetchall()
-        ]
         # The owner by its primary key: the id itself, or the one an attempt's key names.
         suffix = _ATTEMPT_SUFFIX.search(blob_id)
         ids = [blob_id, blob_id[: suffix.start()]] if suffix else [blob_id]
         marks = ", ".join("?" for _ in ids)
-        for row in conn.execute(
-            "SELECT id, version, blob_attempt FROM artifact_versions "
-            f"WHERE version = ? AND id IN ({marks}) "
-            "AND blob_of IS NULL AND superseded_by IS NULL",
-            (version, *ids),
-        ).fetchall():
-            if _own_blob_key(row["id"], row["version"], row["blob_attempt"]) == (blob_id, version):
-                versions.append((row["id"], row["version"]))
+        versions = [
+            (row["id"], row["version"])
+            for row in conn.execute(
+                "SELECT id, version, blob_attempt, blob_of FROM artifact_versions "
+                "WHERE blob_of = ? "
+                "UNION ALL "
+                "SELECT id, version, blob_attempt, blob_of FROM artifact_versions "
+                f"WHERE version = ? AND id IN ({marks}) "
+                "AND blob_of IS NULL AND superseded_by IS NULL",
+                (key, version, *ids),
+            ).fetchall()
+            if row["blob_of"]
+            or _own_blob_key(row["id"], row["version"], row["blob_attempt"]) == (blob_id, version)
+        ]
         return sorted(versions)
 
-    def _drop_unread(self, keys: Collection[tuple[str, int]]) -> None:
-        """Delete blobs no version reads any more, once that is committed.
+    def _drop_unread(self, keys: Collection[tuple[str, int]]) -> set[tuple[str, int]]:
+        """Delete each of the blob *keys* no version reads (``_sharing``); return those.
 
-        A delete that fails leaves bytes nothing reads, never a version without any.
+        The only way a version's bytes go once the version goes or comes to read
+        others'. A key found unread stays so: a version comes to read a key only under
+        the lock of one reading it, and nothing writes a key again once nothing reads
+        it (an import or a reclaim writes a fresh attempt's key, and a freed version
+        number is never handed out again). A delete that fails leaves bytes nothing
+        reads, never a version without any.
         """
-        for blob_id, version in keys:
+        unread: set[tuple[str, int]] = set()
+        conn = self._get_connection()
+        try:
+            for key in sorted(set(keys)):
+                if not self._sharing(conn, _key_ref(key)):
+                    unread.add(key)
+        finally:
+            conn.close()
+        # After the connection: remote deletes would park a pooled slot.
+        for blob_id, version in sorted(unread):
             try:
                 self.blob_store.delete_blob(blob_id, version)
             except Exception:
@@ -3776,6 +3813,7 @@ class ArtifactStore:
                     blob_id,
                     version,
                 )
+        return unread
 
     def _serialize_audit(self, conn: StoreConnection) -> None:
         """On Postgres, hold the audit lock until commit, so ``seq`` order is commit order.
@@ -4319,12 +4357,11 @@ class ArtifactStore:
     def delete_attempt_blob(self, artifact_id: str, version: int, attempt: str) -> None:
         """Remove what a build attempt wrote, once it will never be promoted.
 
-        Keeps the bytes when the version was promoted from this attempt: two finalize
-        requests under one lease share an attempt id.
+        Keeps the bytes while a version reads them: the version promoted from this
+        attempt (two finalize requests under one lease share an attempt id), even once
+        :meth:`settled_attempts` no longer finds its row.
         """
-        if self._blob_key(artifact_id, version) == (attempt_blob_id(artifact_id, attempt), version):
-            return
-        self.blob_store.delete_blob(attempt_blob_id(artifact_id, attempt), version)
+        self._drop_unread([(attempt_blob_id(artifact_id, attempt), version)])
 
     def blob_exists(self, artifact_id: str, version: int, attempt: str | None = None) -> bool:
         """Check whether a version's blob (or ``attempt``'s) exists."""
@@ -5917,7 +5954,8 @@ class ArtifactStore:
         artifact must belong to that tenant or be tenantless. Returns False if it does
         not exist or belongs to another tenant. A version that reads these bytes
         through ``superseded_by`` gets a copy of its own first. Bytes another version
-        also reads (``blob_of``) stay for it: they go with the last version reading them.
+        also reads (``blob_of``) stay for it: they go with the last version reading them,
+        decided once this delete is committed (``_drop_unread``).
 
         An explicit delete beats lineage and requirements: unlike a sweep, it does not
         ask whether a named, published or held version descends from this one or
@@ -5935,6 +5973,7 @@ class ArtifactStore:
         # Each pointer's copy, by the attempt it is under; any the delete leaves unused go.
         copies: dict[tuple[str, int], str] = {}
         used: set[tuple[str, int]] = set()
+        # The keys this version stored or read bytes under, which may now be unread.
         unread: list[tuple[str, int]] = []
         conn = self._get_connection()
         try:
@@ -5953,8 +5992,6 @@ class ArtifactStore:
             own_blob = _own_blob_key(artifact_id, version, row["blob_attempt"])
             if row["blob_of"]:
                 own_blob = _split_ref(row["blob_of"])
-            # The versions whose bytes are under this one's key: locked with it, below.
-            sharing = [] if row["superseded_by"] else self._sharing(conn, _key_ref(own_blob))
             # Every version reading these bytes through superseded_by gets its own copy
             # first, held or not: a sweep never parts a pointer from its bytes either, and
             # an alias, a name or an id's current value may be the pointer. Copied before
@@ -5970,20 +6007,14 @@ class ArtifactStore:
             # first: a duplicate's finalize locks it before pointing at it, so the pointers
             # and holds read below are all there will be. Not during a sweep batch: its
             # claim locks a group's rows in its own order, and a canonical and its
-            # pointers are one group.
-            # With this row, in key order, the other versions reading its bytes: two deletes
-            # of a key's last two versions then queue, and the later sees the earlier's gone,
-            # and a version coming to read them (_lock_sharing) waits or is seen below.
+            # pointers are one group. A version coming to read its bytes (_lock_sharing)
+            # waits for it, and then finds it gone.
             self._hold_off_sweeps(conn)
-            locked = 0
-            for key in sorted({*sharing, (artifact_id, version)}):
-                count = conn.execute(
-                    "UPDATE artifact_versions SET last_used_at = last_used_at "
-                    "WHERE id = ? AND version = ?",
-                    key,
-                ).rowcount
-                if key == (artifact_id, version):
-                    locked = count
+            locked = conn.execute(
+                "UPDATE artifact_versions SET last_used_at = last_used_at "
+                "WHERE id = ? AND version = ?",
+                (artifact_id, version),
+            ).rowcount
             if not locked:
                 conn.rollback()
                 return False
@@ -6112,29 +6143,24 @@ class ArtifactStore:
                 (artifact_id, version),
             )
             # Its own key, which holds nothing when it read another's (a pointer's, or one
-            # whose finalize deleted it), and the key it read once no version reads it.
+            # whose finalize deleted it), and the key it read: each goes unless still read.
             unread.append(own)
             if gone["blob_of"]:
-                if not self._sharing(conn, gone["blob_of"]):
-                    unread.append(_split_ref(gone["blob_of"]))
-            elif not gone["superseded_by"] and self._sharing(conn, _key_ref(own)):
-                unread.clear()
+                unread.append(_split_ref(gone["blob_of"]))
             self._raise_high_water(conn, [(artifact_id, version)])
             conn.commit()
             used = {(p["id"], p["version"]) for p in held_pointers}
         finally:
             conn.close()
-            for (pointer_id, pointer_version), attempt in copies.items():
-                if (pointer_id, pointer_version) not in used:
-                    self.blob_store.delete_blob(
-                        attempt_blob_id(pointer_id, attempt), pointer_version
-                    )
-
-        # Blob deletion is network I/O against S3 / GCS / Azure, and it runs
-        # after the metadata is durably gone, so it needs no connection.
-        # Holding a pooled one across it parks a slot for the round trip.
-        for blob_key in unread:
-            self.blob_store.delete_blob(*blob_key)
+            unread.extend(
+                (attempt_blob_id(pointer_id, attempt), pointer_version)
+                for (pointer_id, pointer_version), attempt in copies.items()
+                if (pointer_id, pointer_version) not in used
+            )
+            # After the metadata is durably gone, and outside the connection: remote
+            # deletes would park a pooled slot for their round trips.
+            if unread:
+                self._drop_unread(unread)
         return True
 
     @staticmethod
@@ -6478,7 +6504,7 @@ class ArtifactStore:
         highest version while keeping a lower one, and a number it frees is never
         handed out again. A folder file goes only with every manifest of its tenant naming it,
         and the cap evicts a folder whole, at its newest member's use. Byte totals count a
-        blob key once, and the cap evicts the versions reading one key together.
+        blob key once, and the cap evicts the versions reading one key together or none.
 
         ``tenant`` limits the sweep, and the ``max_bytes`` measure, to that tenant;
         ``include_tenantless`` adds the legacy tenantless rows every tenant shares.
@@ -6628,6 +6654,8 @@ class ArtifactStore:
                             chosen[(row["id"], row["version"])] = row
                 for key in split(chosen):
                     del chosen[key]
+                # What the cap takes together (a folder, a key's readers): together or not at all.
+                units: list[set[tuple[str, int]]] = []
                 if max_bytes is not None and store_bytes > max_bytes:
                     target = int(max_bytes * _EVICT_TO_FRACTION)
                     gone = dict(freed(chosen))
@@ -6642,6 +6670,8 @@ class ArtifactStore:
                         unit = self._folder_unit(
                             key, row["used"], folders, namers, by_key, chosen, shared
                         )
+                        if unit:
+                            units.append(unit - chosen.keys())
                         for member in unit or ():
                             chosen[member] = by_key[member]
                         # A key is freed by the unit taking the last version reading it.
@@ -6663,9 +6693,16 @@ class ArtifactStore:
                         chosen[key] = row
 
                 chosen = self._with_their_pointers(conn, chosen, candidates, holds.canonical)
-                # The gap and pointer rules can keep a manifest; its files stay with it.
+                # The gap and pointer rules can keep a manifest, whose files stay with it, or
+                # one of a cap's unit, whose others stay too: taken alone they free nothing,
+                # and the next sweep would take them again.
                 held: set[tuple[str, int]] = set()
-                while broken := split(chosen):
+                while broken := split(chosen) | {
+                    key
+                    for unit in units
+                    if not unit <= chosen.keys()
+                    for key in unit & chosen.keys()
+                }:
                     held |= broken
                     chosen = self._with_their_pointers(
                         conn,
@@ -6738,8 +6775,9 @@ class ArtifactStore:
             # its commit: a group's claim then never waits for a row lock while the batch
             # holds an id's high water, which a delete writes after its rows.
             taken: list[tuple[str, int]] = []
-            # The blob keys no version reads any more.
-            unread_keys: set[str] = set()
+            # Each key a taken version stored or read bytes under, with the bytes it frees
+            # once no version reads it (none for a key that held nothing).
+            sizes: dict[tuple[str, int], int] = {}
             # Pointers before their canonicals, so a canonical goes only once nothing reads it;
             # folder files after their manifests, so a file goes only once its folders did;
             # an id's lower versions before its top, which goes only once they did. A failed
@@ -6805,20 +6843,22 @@ class ArtifactStore:
                     batch_began = time.monotonic()
                     in_batch = 0
                 in_batch += len(group)
-                if not self._take(conn, group, protected, stayed, namers):
+                claimed = self._take(conn, group, protected, stayed, namers)
+                if claimed is None:
                     stay(*((row["id"], row["version"]) for row in group))
                     continue
-                for row in group:
+                # From the rows as claimed: a delete since the selection may have given a
+                # pointer a copy of its own.
+                for row in claimed:
                     own = _own_blob_key(row["id"], row["version"], row["blob_attempt"])
-                    if row["superseded_by"] or row["blob_of"]:
-                        pending.append(own)  # holds nothing, or what its finalize left
-                    # A key's bytes go with the last version reading them, under the batch's
-                    # lock: no version comes to read them, or goes, meanwhile.
-                    if not row["superseded_by"] and row["blob_key"] not in unread_keys:
-                        if not self._sharing(conn, row["blob_key"]):
-                            unread_keys.add(row["blob_key"])
-                            pending.append(_split_ref(row["blob_key"]))
-                            deleted_bytes += row["byte_size"] or 0
+                    # A pointer's or a reader's own key holds nothing, or what its finalize left.
+                    reads = row["superseded_by"] or row["blob_of"]
+                    sizes[own] = 0 if reads else row["byte_size"] or 0
+                    pending.append(own)
+                    if row["blob_of"]:
+                        read = _split_ref(row["blob_of"])
+                        sizes[read] = row["byte_size"] or 0
+                        pending.append(read)
                     taken.append((row["id"], row["version"]))
                     deleted_count += 1
 
@@ -6833,21 +6873,12 @@ class ArtifactStore:
         if removed:
             logger.info("garbage_collect: removed %d temp file(s) of abandoned writes", removed)
 
-        # Best-effort blob cleanup after the metadata is durably gone; a failure only orphans bytes.
-        #
-        # Outside the connection scope: thousands of remote deletes at 50-200ms each would hold a
-        # pooled connection for minutes, and concurrent sweeps would exhaust the pool. `collected`
-        # is already materialized.
-        for blob_id, version in collected:
-            try:
-                self.blob_store.delete_blob(blob_id, version)
-            except Exception:
-                logger.exception(
-                    "garbage_collect: failed to delete blob for %s@v=%d "
-                    "(metadata already removed; bytes orphaned)",
-                    blob_id,
-                    version,
-                )
+        # Best-effort blob cleanup after the metadata is durably gone; a failure only orphans
+        # bytes. A key goes once no version reads it, each looked at once however many of
+        # its readers went. Outside the connection scope: thousands of remote deletes at
+        # 50-200ms each would hold a pooled connection for minutes.
+        if collected:
+            deleted_bytes = sum(sizes[key] for key in self._drop_unread(collected))
 
         return {
             "deleted_count": deleted_count,
@@ -6922,24 +6953,24 @@ class ArtifactStore:
         protected: set[tuple[str, int]],
         stayed: set[tuple[str, int]],
         namers: Mapping[tuple[str, int], set[tuple[str, int]]],
-    ) -> bool:
+    ) -> list[StoreRow] | None:
         """Delete *group*'s rows, one or several that need each other gone first, all or
-        none.
+        none; the rows as claimed, or None when any one stays.
 
         Re-checked here, not trusted from the selection: each row is claimed only if
         nothing used or held it since, and none may be needed from outside the group: a
         pointer at it, a requirer of its tenant, a lower version of an id whose top it
         takes. The claim's no-op UPDATE locks the row, so a use cannot land between it
-        and the DELETE. False, with nothing deleted, when any one stays.
+        and the DELETE.
         """
         keys = {(row["id"], row["version"]) for row in group}
         label = ", ".join(f"{a}@v={v}" for a, v in sorted(keys))
         if any(namers.get(key, set()) & stayed for key in keys):
             logger.info("garbage_collect: keeping %s, a folder naming one stayed.", label)
-            return False
+            return None
         if keys & protected:
             logger.info("garbage_collect: keeping %s, one held since they were selected.", label)
-            return False
+            return None
         # A savepoint: on Postgres a failed statement aborts the whole transaction, and
         # the batch's commit would then silently roll back every row.
         conn.execute("SAVEPOINT gc_group")
@@ -6947,7 +6978,8 @@ class ArtifactStore:
             # Statements over the whole group, not one per row: a batch holds every
             # writer that can create a hold off, and a long group (an id's versions each
             # reading the one before) cost several round trips a row on Postgres.
-            taken = self._claim_unheld(conn, group) and not self._needed_outside(conn, keys)
+            claimed = self._claim_unheld(conn, group)
+            taken = claimed is not None and not self._needed_outside(conn, keys)
             if taken:
                 self._delete_versions_children(conn, keys)
                 for chunk in _chunks(sorted(keys)):
@@ -6964,11 +6996,16 @@ class ArtifactStore:
                 "garbage_collect: keeping %s, one used or held since they were selected.", label
             )
         conn.execute("RELEASE SAVEPOINT gc_group")
-        return taken
+        return claimed if taken else None
 
-    def _claim_unheld(self, conn: StoreConnection, group: Sequence[StoreRow]) -> bool:
-        """Lock *group*'s versions; whether every one is still there, used no later than
-        when it was selected, and unheld.
+    def _claim_unheld(
+        self, conn: StoreConnection, group: Sequence[StoreRow]
+    ) -> list[StoreRow] | None:
+        """Lock *group*'s versions; the rows as locked, if every one is still there, used
+        no later than when it was selected, and unheld, else None.
+
+        Which keys their bytes are under is read here too: a delete since the selection
+        may have given a pointer a copy of its own.
 
         The use and the holds are read after the lock, not in its statement: on Postgres
         a statement judges its own subqueries from a snapshot older than its wait for the
@@ -6983,17 +7020,20 @@ class ArtifactStore:
                 params,
             ).rowcount
             if locked != len(chunk):
-                return False
+                return None
+        claimed: list[StoreRow] = []
         for chunk in _chunks(keys):
             rows, params = _key_rows(chunk)
             for row in conn.execute(
-                "SELECT id, version, COALESCE(last_used_at, created_at) AS used "
+                "SELECT id, version, COALESCE(last_used_at, created_at) AS used, "
+                "blob_attempt, blob_of, superseded_by, byte_size "
                 f"FROM artifact_versions WHERE (id, version) IN ({rows})",
                 params,
             ).fetchall():
                 if row["used"] > selected[(row["id"], row["version"])]:
-                    return False
-        return not self._held_among(conn, keys)
+                    return None
+                claimed.append(row)
+        return None if self._held_among(conn, keys) else claimed
 
     @staticmethod
     def _held_among(conn: StoreConnection, keys: Sequence[tuple[str, int]]) -> bool:
@@ -7474,20 +7514,11 @@ class ArtifactStore:
         finally:
             conn.close()
 
-        # Outside the connection scope: remote blob deletes are network I/O
-        # and would otherwise park a pooled slot for the whole sweep.
-        for row in rows:
-            try:
-                attempt = row["blob_attempt"]
-                blob_id = attempt_blob_id(row["id"], attempt) if attempt else row["id"]
-                self.blob_store.delete_blob(blob_id, row["version"])
-            except Exception:
-                logger.exception(
-                    "cleanup_failed: failed to delete blob for %s@v=%d "
-                    "(metadata already removed; bytes orphaned)",
-                    row["id"],
-                    row["version"],
-                )
+        # A failed row's key may be one another version reads: a failed row imported at
+        # the number of a deleted version whose bytes are still read.
+        self._drop_unread(
+            [_own_blob_key(row["id"], row["version"], row["blob_attempt"]) for row in rows]
+        )
         return len(rows), looked_at
 
     def stats(

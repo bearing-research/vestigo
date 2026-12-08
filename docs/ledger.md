@@ -111,7 +111,11 @@ if hit is None:
   outlives the version that first stored it. `stats`, `get_usage` and
   `garbage_collect` count each key's bytes once. A `content_sha256` passed to a
   finalize is trusted as the bytes' digest; `import_artifact` hashes the bytes it
-  writes and refuses ones that differ from the record's.
+  writes and refuses ones that differ from the record's. Stored again, not shared:
+  an import's bytes, a minted id's, another tenant's, a version with no digest, bytes
+  under a build attempt's key (its signed upload URL may write it until its window
+  closes, which the store cannot see), and the copy a pointer gets when its canonical
+  is deleted.
 - **Ids** may not contain `/`, `\` or `@v=`, be `..`, or end in `~` and 16 to 64
   lowercase hex digits (the blob key of another id's build attempt): `create_artifact`
   raises `ValueError`. Prefix filters (`list_versions_by_id_prefix`, `exclude_id_prefix`,
@@ -334,8 +338,8 @@ you pass select:
 
 - `max_idle_days`: versions idle that long;
 - `max_bytes`: the least recently used, down to 80% of the cap. Versions reading one
-  blob key go together, at their newest one's use, since only together do they free
-  its bytes;
+  blob key go together or not at all, at their newest one's use, since only together do
+  they free its bytes;
 - `keep_superseded`: each id's versions past that many earlier ones;
 - `collectable`: versions you know nothing needs, such as
   `releases.collectable_checkpoints(keep=k)`: every accepted checkpoint except, of

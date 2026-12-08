@@ -13,19 +13,23 @@ All notable changes to vestigo are recorded here. The format follows
   that one's blob key, recorded in the new `blob_of` column, and its own copy is deleted
   after the commit (a delete that fails there only orphans bytes). A forced rerun that
   writes the same bytes again, or two outputs holding one object, store them once; the
-  outputs of one call share among themselves. Nothing else is shared: each version
-  keeps its own lineage, retention and last use, and the bytes go with the last
-  version reading them, a delete or a sweep deciding with every such version locked.
-  `stats`, `get_usage` and `garbage_collect` count each blob key once, and the byte
-  cap evicts the versions reading one key together. Migration 23 adds `blob_of` and
-  the indexes `idx_versions_blob_of` and `idx_versions_content`. (#PRNUM)
+  outputs of one call share among themselves. Bytes under a build attempt's key are
+  never read by another version: its signed upload URL may still write them. Nothing
+  else is shared: each version keeps its own lineage, retention and last use, and the
+  bytes go with the last version reading them. Every path that deletes a version's
+  bytes once the version goes or changes (a delete, a sweep, `cleanup_failed`,
+  `delete_attempt_blob`, an import filling a failed row, a finalize) deletes a key only
+  once no version reads it. `stats`, `get_usage` and `garbage_collect` count each blob
+  key once, and the byte cap evicts the versions reading one key together or not at
+  all. Migration 23 adds `blob_of` and the indexes `idx_versions_blob_of` and
+  `idx_versions_content`. (#PRNUM)
 - `finalize_canonical_together` holds sweeps off before its first lock, as every other
   writer that locks a version does: on Postgres it could deadlock with a sweep's batch.
   It and a release's `accept` refuse an output staged twice with `ValueError`. (#PRNUM)
 - `import_artifact` hashes the bytes it writes and refuses ones whose digest differs
   from the record's `content_sha256` (`ValueError`), and records the digest of a file
   it imports with none. A no-op import rewrites a lost blob only with bytes matching
-  the stored version's digest. (#PRNUM)
+  the stored version's digest, or any bytes when it records none (`''` or NULL). (#PRNUM)
 
 ### Fixed
 
@@ -33,7 +37,8 @@ All notable changes to vestigo are recorded here. The format follows
   bytes under a fresh attempt key (`blob_attempt`) rather than its plain one, which the
   duplicate's finalize deletes after its commit: a delete landing between the two left
   the version with no bytes. A delete that refuses, or loses its row to another, deletes
-  the copies it made. (#PRNUM)
+  the copies it made, and a sweep frees the key the version holds as it claims it, not
+  as it selected it, so a copy made between the two goes with it. (#PRNUM)
 
 ## 0.9.1 - 2026-12-06
 

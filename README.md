@@ -16,8 +16,10 @@ consumer, and imports nothing of it. *Vestigo* is Latin for "I track down, I tra
 
 - **Results by provenance.** A rerun of the same computation over the same inputs
   finds the stored result and computes nothing. Versions are never rewritten; names,
-  aliases and tags point at them. Equal bytes are stored once, however many versions
-  hold them.
+  aliases and tags point at them. A finalized version whose bytes another version of
+  its tenant already stores usually reads that copy instead of keeping its own
+  ([the ledger guide](https://github.com/bearing-research/vestigo/blob/main/docs/ledger.md)
+  lists what is stored again).
 - **Lineage.** Each version records the versions it was computed from, and a
   content-addressed graph records what produced it, walked with bounded traversals.
 - **Builds and releases.** A long computation is a build. Its workers hold leased
