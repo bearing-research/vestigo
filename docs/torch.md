@@ -888,9 +888,13 @@ file's id, version, size and digest. A signing ledger also verifies its own load
 its own public key, so a resume or branch refuses a checkpoint that was changed after
 it was signed.
 
-The key goes wherever the ledger's description goes:
+Each rank signs with its own ledger's key, so every rank opens its `Ledger` with the
+signing key. The ranks agree on signing at `ledger.run`: a run where some ranks can
+sign and others cannot (a rank with only the verify key) does not open, on any rank.
+The key also goes wherever the ledger's description goes:
 
-- to every rank, in the attempt rank 0 sends over the process group at `ledger.run`;
+- to every rank, in the attempt rank 0 sends over the process group at `ledger.run`
+  (each rank still signs with its own);
 - to the async writer subprocess, pickled.
 
 Treat every machine in the training job as holding the key.

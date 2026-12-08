@@ -67,7 +67,8 @@ def canonical_role(role: str) -> bytes:
 
 
 def canonical_domain(domain: str) -> bytes:
-    if not DOMAIN_RE.match(domain):
+    # fullmatch: the pattern's "$" also matches before a final newline.
+    if not DOMAIN_RE.fullmatch(domain):
         raise ValueError(f"domain {domain!r} is not lowercase ASCII [a-z0-9_-./]")
     return domain.encode("ascii")
 

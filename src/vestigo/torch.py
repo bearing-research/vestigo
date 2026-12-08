@@ -363,16 +363,22 @@ class Remote:
     names the same objects everywhere.
 
     Raises:
-        ValueError: the URI has another scheme, or no bucket.
+        ValueError: the URI has another scheme, no bucket, or a bucket and no key: the
+            whole bucket is ``s3://bucket/``.
     """
 
     uri: str
     settings: BlobSettings = field(default_factory=BlobSettings, repr=False)
 
     def __post_init__(self) -> None:
-        scheme, bucket, _ = self._parts()
+        scheme, bucket, key = self._parts()
         if scheme not in _REMOTE_STORES or not bucket:
             raise ValueError(f"{self.uri!r} is not s3://, gs:// or az:// with a bucket")
+        if not key and not self.uri.endswith("/"):
+            # Pinned as one object, it would list as the whole bucket.
+            raise ValueError(
+                f"{self.uri!r} names a bucket and no object: end it with '/' for every object"
+            )
 
     def _parts(self) -> tuple[str, str, str]:
         """The URI's scheme, bucket and key (or prefix)."""
@@ -1024,9 +1030,10 @@ class Ledger:
     rank 0 every checkpoint it accepts, and the ledger verifies with the key's public
     half. With ``verify_key``
     alone it verifies and cannot sign: a reader (an evaluation job, another team).
-    Either way every load is verified, and an unsigned checkpoint is refused. The
-    signing key travels from rank 0 to every rank and the async writer; give it to the
-    training job, never to readers.
+    Either way every load is verified, and an unsigned checkpoint is refused. Each rank
+    signs with its own ledger's key, so every rank of a run needs it, and a run whose
+    ranks do not all sign does not open; the key travels to the async writer too. Give
+    it to the training job, never to readers.
 
     Raises:
         ValueError: a key is not a raw Ed25519 key, or *verify_key* is not
@@ -1262,6 +1269,8 @@ class Ledger:
                 # A save is collective only when synchronous, and meets at the barrier.
                 "saves": [isinstance(saver, SyncCheckpointSaverConfig), barrier],
                 "verify_key": verify_key.hex() if verify_key is not None else None,
+                # Each rank signs its report with its own key: rank 0 refuses an unsigned one.
+                "signs": self.config.signing_key is not None,
             }
 
         rank, world = _group()

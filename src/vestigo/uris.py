@@ -31,8 +31,9 @@ def _patterns(scheme: str) -> tuple[re.Pattern[str], re.Pattern[str], re.Pattern
     prefix = re.escape(scheme) + "://"
     # An id may hold ``@`` (``x@iter=3``) but never ``@v=``, so the last ``@v=`` ends it.
     # Matched whole and across newlines: ``$`` alone lets a trailing newline through.
+    # A version as artifact_uri writes it: ASCII, no leading zero, so one string per version.
     return (
-        re.compile(rf"{prefix}artifact/(.+)@v=(\d+)", re.DOTALL),
+        re.compile(rf"{prefix}artifact/(.+)@v=(0|[1-9][0-9]*)", re.DOTALL),
         re.compile(rf"{prefix}artifact/((?:(?!@v=).)+)", re.DOTALL),
         re.compile(rf"{prefix}name/(.+)", re.DOTALL),
     )
