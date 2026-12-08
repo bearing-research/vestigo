@@ -6247,3 +6247,146 @@ class TestWhyAStoreStaysOverItsCap:
         fields = ("store_bytes", "deleted_bytes", "current_bytes", "recent_bytes")
         assert [planned[f] for f in fields] == [swept[f] for f in fields]
         assert (planned["dry_run"], swept["dry_run"]) == (True, False)
+
+    def _left(self, result) -> int:
+        """What stays: the two figures never exceed it."""
+        left = result["store_bytes"] - result["deleted_bytes"]
+        assert result["current_bytes"] + result["recent_bytes"] <= left
+        return left
+
+    def test_a_recent_pointer_keeps_its_idle_canonical(self, store):
+        big, c2, q2 = _ipc_bytes(40), _ipc_bytes(1), _ipc_bytes(2)
+        _stored_once(store, "c", "p-c-1", big)
+        _stored_once(store, "c", "p-c-2", c2)
+        _stored_once(store, "q", "p-c-1", big)  # q@1 points at c@1
+        _stored_once(store, "q", "p-q-2", q2)
+        _used_ago(store, "c", 10_000)
+        _used_ago(store, "q", 10_000, version=2)
+        assert _reads(store, "q", 1)[1] == "c@v=1"
+
+        result = store.garbage_collect(**self.SWEEP)
+
+        assert result["deleted_count"] == 0
+        assert result["current_bytes"] == self._sizes(c2, q2)
+        assert result["recent_bytes"] == len(big)
+        assert self._left(result) == self._sizes(big, c2, q2)
+
+    def test_a_recent_lower_version_keeps_a_minted_id_s_idle_top(self, store):
+        low, top = _ipc_bytes(1), _ipc_bytes(40)
+        _stored_once(store, "m", "p-m-1", low, minted=True)
+        _stored_once(store, "m", "p-m-2", top, minted=True)
+        _used_ago(store, "m", 10_000, version=2)
+
+        result = store.garbage_collect(**self.SWEEP)
+
+        assert result["deleted_count"] == 0
+        assert (result["current_bytes"], result["recent_bytes"]) == (0, self._sizes(low, top))
+
+    def test_a_recent_manifest_keeps_its_idle_file_and_that_id_s_top(self, store):
+        file, top, m1, m2 = _ipc_bytes(40), _ipc_bytes(1), _ipc_bytes(2), _ipc_bytes(3)
+        _stored_once(store, "f", "p-f-1", file, minted=True)
+        _stored_once(store, "f", "p-f-2", top, minted=True)
+        _stored_once(store, "man", "p-man-1", m1, requires=[("f", 1)])
+        _stored_once(store, "man", "p-man-2", m2)
+        _used_ago(store, "f", 10_000)
+        _used_ago(store, "man", 10_000, version=2)
+
+        result = store.garbage_collect(**self.SWEEP)
+
+        assert result["deleted_count"] == 0
+        assert result["current_bytes"] == len(m2)
+        assert result["recent_bytes"] == self._sizes(file, top, m1)
+
+    def test_a_recent_manifest_keeps_its_exempt_files(self, store):
+        """Strata's shape: a folder's files are exempt ids, kept while a manifest is."""
+        a, b, m1, m2 = _ipc_bytes(40), _ipc_bytes(1), _ipc_bytes(2), _ipc_bytes(3)
+        _stored_once(store, "file-a", "p-fa", a, minted=True)
+        _stored_once(store, "file-b", "p-fb", b, minted=True)
+        _stored_once(store, "man", "p-man-1", m1, requires=[("file-a", 1)])
+        _stored_once(store, "man", "p-man-2", m2, requires=[("file-b", 1)])
+        for artifact_id in ("file-a", "file-b"):
+            _used_ago(store, artifact_id, 10_000)
+        _used_ago(store, "man", 10_000, version=2)
+
+        result = store.garbage_collect(
+            **self.SWEEP, exempt=lambda artifact_id: artifact_id.startswith("file-")
+        )
+
+        assert result["deleted_count"] == 0
+        assert result["current_bytes"] == self._sizes(b, m2)
+        assert result["recent_bytes"] == self._sizes(a, m1)
+
+    def test_an_exempt_id_s_versions_are_in_neither(self, store):
+        """Only ``collectable`` takes them: no floor keeps them, recently used or not."""
+        old, recent, current = _ipc_bytes(40), _ipc_bytes(30), _ipc_bytes(1)
+        for version, data in enumerate((old, recent, current), start=1):
+            _stored_once(store, "e", f"p-e-{version}", data)
+        _used_ago(store, "e", 10_000, version=1)
+
+        result = store.garbage_collect(**self.SWEEP, exempt=lambda artifact_id: artifact_id == "e")
+
+        assert result["deleted_count"] == 0
+        assert (result["current_bytes"], result["recent_bytes"]) == (len(current), 0)
+        assert self._left(result) == self._sizes(old, recent, current)
+
+    def test_a_tenant_s_sweep_counts_its_own_bytes(self, store):
+        """With ``include_tenantless`` the legacy rows count too; another tenant's never."""
+        acme, legacy, other = (_ipc_bytes(n) for n in (1, 2, 3))
+        recent_legacy, recent_other = _ipc_bytes(30), _ipc_bytes(40)
+        _stored_once(store, "a", "p-a", acme, tenant="acme")
+        _stored_once(store, "n", "p-n-1", recent_legacy)
+        _stored_once(store, "n", "p-n-2", legacy)
+        _stored_once(store, "o", "p-o-1", recent_other, tenant="other")
+        _stored_once(store, "o", "p-o-2", other, tenant="other")
+        for artifact_id in "ano":
+            _used_ago(store, artifact_id, 10_000, version=2 if artifact_id != "a" else 1)
+
+        own = store.garbage_collect(dry_run=True, tenant="acme", **self.SWEEP)
+        with_legacy = store.garbage_collect(
+            dry_run=True, tenant="acme", include_tenantless=True, **self.SWEEP
+        )
+
+        assert (own["store_bytes"], own["current_bytes"], own["recent_bytes"]) == (
+            len(acme),
+            len(acme),
+            0,
+        )
+        assert (
+            with_legacy["store_bytes"],
+            with_legacy["current_bytes"],
+            with_legacy["recent_bytes"],
+        ) == (
+            self._sizes(acme, recent_legacy, legacy),
+            self._sizes(acme, legacy),
+            len(recent_legacy),
+        )
+
+    def test_with_collect_latest_a_recent_current_value_counts_as_recent(self, store):
+        old, current = _ipc_bytes(40), _ipc_bytes(1)
+        _stored_once(store, "x", "p-x-1", old)
+        _stored_once(store, "x", "p-x-2", current)
+        _used_ago(store, "x", 10_000, version=1)
+
+        result = store.garbage_collect(**self.SWEEP, collect_latest=True)
+
+        assert store.get_artifact("x", 1) is None
+        assert (result["current_bytes"], result["recent_bytes"]) == (0, len(current))
+        assert self._left(result) == len(current)
+
+    def test_a_recent_reader_keeps_the_other_readers_of_its_key(self, store):
+        """s@1 reads r@1's bytes: the cap takes a key's readers together, so s@1 stays
+        with r@1, and s@2, its minted id's top, stays above it."""
+        shared, top, r2 = _ipc_bytes(20), _ipc_bytes(40), _ipc_bytes(1)
+        _stored_once(store, "r", "p-r-1", shared)
+        _stored_once(store, "r", "p-r-2", r2)
+        _stored_once(store, "s", "p-s-1", shared, minted=True)
+        _stored_once(store, "s", "p-s-2", top, minted=True)
+        _used_ago(store, "r", 10_000, version=2)
+        _used_ago(store, "s", 10_000)
+        assert _reads(store, "s", 1)[2] == "r@v=1"
+
+        result = store.garbage_collect(**self.SWEEP)
+
+        assert result["deleted_count"] == 0
+        assert result["current_bytes"] == len(r2)
+        assert result["recent_bytes"] == self._sizes(shared, top)
