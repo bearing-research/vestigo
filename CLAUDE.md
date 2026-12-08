@@ -75,7 +75,7 @@ to PyPI and attaches the same files to a GitHub release. ty checks `src` only.
 
 | Module | Holds |
 | --- | --- |
-| `store` | `ArtifactStore`: versions, names, aliases, tags, publications, retention roots (a pin is one), audit log, GC, `register_validator`, the process-wide instance |
+| `store` | `ArtifactStore`: versions (equal bytes stored once), names, aliases, tags, publications, retention roots (a pin is one), audit log, GC, `register_validator`, the process-wide instance |
 | `build_store` | `BuildStore`: builds, leases, attempts, console chunks; `find_open_build` by computation key |
 | `releases` | `ReleaseStore`: a build's checkpoint and final releases, fenced on the attempt's lease, accepted only once every output's bytes are stored |
 | `operations` | the typed operations a release runs in its transaction (`CheckBuildLease`, `AssertReferenceRevision`, `AssignAuthority`, `AdvanceReference`, `InsertAuditEvent`) |
@@ -97,6 +97,13 @@ entry point, and the README's overview when a capability is added.
 1. **A provenance hash is not an identity.** One ready row per
    `(tenant, provenance_hash)`; a finalize that finds its provenance held
    under another id supersedes its own row with a pointer at the holder.
+   Equal bytes are another matter: a version made ready whose bytes (digest
+   and size) another of its tenant stores reads them under that one's blob key
+   (`blob_of`), and is otherwise independent; a key's bytes go with the last
+   version reading them, decided after the commit (`_drop_unread`, the one
+   path that deletes a version's bytes). Sharing changes no writer's lock
+   order; it runs after a writer's last wait on a version row or index entry
+   and takes only non-waiting share locks (`_lock_sharing`).
 2. **A sweep takes a canonical only once nothing points at it**, and
    recomputes reachability under the write lock per batch; retention roots
    and required edges are one closure. On Postgres a batch holds the sweep's

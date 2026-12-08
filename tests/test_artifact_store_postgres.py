@@ -18,6 +18,7 @@ from dataclasses import replace
 import anyio.to_thread
 import psycopg
 import pytest
+from race_helpers import first_paused, until_it_waits
 
 import vestigo.build_store
 from vestigo.build_store import BuildStore
@@ -454,22 +455,6 @@ class TestFindReadyAndSetName:
         assert store.get_artifact("a1", first).state == "superseded"
 
 
-def _until_it_waits(store, thread: threading.Thread) -> None:
-    """Return once *thread* waits on a lock another session holds, or has ended."""
-    probe = store._get_connection()
-    deadline = time.monotonic() + 30
-    try:
-        while thread.is_alive():
-            assert time.monotonic() < deadline, "it never came to wait on the lock"
-            row = probe.execute("SELECT count(*) AS n FROM pg_locks WHERE NOT granted").fetchone()
-            probe.commit()
-            if row["n"]:
-                return
-            thread.join(timeout=0.05)
-    finally:
-        probe.close()
-
-
 class TestASweepBatchHoldsOffHoldWriters:
     """A sweep batch takes the sweep's key exclusively and every writer that can create a
     hold takes it shared, first, so no hold lands while a batch claims; so does a delete,
@@ -485,6 +470,7 @@ class TestASweepBatchHoldsOffHoldWriters:
         "set_name",
         "find_ready_and_set_name",
         "finalize_artifact",
+        "finalize_canonical_together",
         "set_alias",
         "request_alias_change",
         "approve_alias_change",
@@ -537,6 +523,9 @@ class TestASweepBatchHoldsOffHoldWriters:
             "finalize_artifact": lambda: store.finalize_artifact(
                 "b", building, "{}", row_count=0, byte_size=5
             ),
+            "finalize_canonical_together": lambda: store.finalize_canonical_together(
+                [StagedVersion("b", building, "{}", 0, 5, hashlib.sha256(b"other").hexdigest())]
+            ),
             "set_alias": lambda: store.set_alias("m", "prod", "v", version),
             "request_alias_change": lambda: store.request_alias_change(
                 "m", "prod", "set", "v", version
@@ -564,7 +553,7 @@ class TestASweepBatchHoldsOffHoldWriters:
             node.begin_write(batch, _SWEEP_KEY)
             writing = threading.Thread(target=write)
             writing.start()
-            _until_it_waits(store, writing)
+            until_it_waits(store, writing)
             assert writing.is_alive(), f"{writer} went ahead of the sweep batch"
             # A row lock or a write gives the waiting writer a transaction id, and a key
             # (an id's, a build's, the audit's) is an advisory lock: it locked something
@@ -614,7 +603,7 @@ class TestASweepBatchHoldsOffHoldWriters:
             node.begin_write(batch, _SWEEP_KEY)
             publishing = threading.Thread(target=publish)
             publishing.start()
-            _until_it_waits(store, publishing)
+            until_it_waits(store, publishing)
             assert publishing.is_alive()
             assert streamed == [("v", version)], "it streamed under the sweep's key"
         finally:
@@ -673,7 +662,7 @@ class TestASweepBatchHoldsOffHoldWriters:
         assert claiming.wait(30)
         naming = threading.Thread(target=name)
         naming.start()
-        _until_it_waits(store, naming)
+        until_it_waits(store, naming)
         release_sweep.set()
         sweeping.join()
         naming.join()
@@ -738,7 +727,7 @@ class TestGarbageCollection:
         approving.start()
         assert aliasing.wait(30)
         release_sweep.set()
-        _until_it_waits(store, sweeping)
+        until_it_waits(store, sweeping)
         release_approval.set()
         approving.join()
         sweeping.join()
@@ -787,7 +776,7 @@ class TestGarbageCollection:
         assert holding.wait(30)
         sweeping = threading.Thread(target=sweep)
         sweeping.start()
-        _until_it_waits(store, sweeping)
+        until_it_waits(store, sweeping)
         release.set()
         finalizing.join()
         sweeping.join()
@@ -815,7 +804,8 @@ class TestGarbageCollection:
     @staticmethod
     def _ready(store, artifact_id: str, provenance: str, *, minted: bool = False) -> int:
         version = store.create_artifact(artifact_id, provenance, _spec(), minted=minted)
-        store.write_blob(artifact_id, version, b"bytes")
+        # Distinct bytes, so no two versions share a blob.
+        store.write_blob(artifact_id, version, f"{artifact_id}-{version}".encode())
         store.finalize_artifact(artifact_id, version, "{}", row_count=0, byte_size=100)
         return version
 
@@ -955,7 +945,7 @@ class TestGarbageCollection:
         assert store.delete_artifact("a1", 1)
 
         assert store.read_blob("a2", 1) == b"bytes"
-        assert store.blob_store.blob_exists("a2", 1)
+        assert store.blob_exists("a2", 1)
 
     @pytest.mark.parametrize("hold", ["publish", "pin"])
     def test_deleting_a_canonical_whose_blob_is_gone_under_a_held_reader_refuses(self, store, hold):
@@ -1059,7 +1049,7 @@ class TestGarbageCollection:
         try:
             assert written.wait(10)
             cleaner.start()
-            _until_it_waits(store, cleaner)
+            until_it_waits(store, cleaner)
             assert cleaner.is_alive(), "the batch went ahead of the edge being written"
         finally:
             commit.set()
@@ -1668,7 +1658,7 @@ class TestOneOpenExecutionOnPostgres:
         assert inserted.wait(30)
         waiter = threading.Thread(target=opening, args=(waiter_id,))
         waiter.start()
-        _until_it_waits(store, waiter)
+        until_it_waits(store, waiter)
         release.set()
         holder.join(30)
         waiter.join(30)
@@ -1944,7 +1934,7 @@ class TestWriterSerialization:
         assert holding_row.wait(30)
         accepting = threading.Thread(target=accept)
         accepting.start()
-        _until_it_waits(store, accepting)
+        until_it_waits(store, accepting)
         release_hit.set()
         hitting.join()
         accepting.join()
@@ -2000,7 +1990,7 @@ class TestWriterSerialization:
         assert audited.wait(30)
         deleting = threading.Thread(target=delete)
         deleting.start()
-        _until_it_waits(store, deleting)
+        until_it_waits(store, deleting)
         release_accept.set()
         accepting.join()
         deleting.join()
@@ -2063,7 +2053,7 @@ class TestWriterSerialization:
         assert checking.wait(30)
         abandoning = threading.Thread(target=abandon)
         abandoning.start()
-        _until_it_waits(store, abandoning)
+        until_it_waits(store, abandoning)
         release_accept.set()
         accepting.join()
         abandoning.join()
@@ -2837,3 +2827,231 @@ class TestOneClockForEveryHost:
 
         assert store.sweep_zombie_builds(max_age_seconds=60) == 0
         assert store.get_artifact("art", 1).state == "building"
+
+
+class TestEqualBytesOnPostgres:
+    """A version coming to read another's bytes, against a sweep's batch."""
+
+    def test_outputs_finalized_together_wait_for_a_batch_claiming_what_they_read(
+        self, store, postgres_dsn
+    ):
+        """The batch claims a ready row the promote supersedes, then the row whose bytes
+        the promote reads: had the promote locked that one first, the two would deadlock
+        (review finding 1)."""
+        data = b"shared-bytes"
+        for artifact_id, provenance, held in (("h", "ph", data), ("r", "ps", b"other")):
+            version = store.create_artifact(artifact_id, provenance, _spec())
+            store.write_blob(artifact_id, version, held)
+            store.finalize_artifact(artifact_id, version, "{}", row_count=0, byte_size=len(held))
+        staged_version = store.create_artifact("s", "ps", _spec())
+        store.write_blob("s", staged_version, data)
+        staged = StagedVersion(
+            "s", staged_version, "{}", 0, len(data), hashlib.sha256(data).hexdigest()
+        )
+        errors: list[BaseException] = []
+
+        def write() -> None:
+            try:
+                store.finalize_canonical_together([staged])
+            except BaseException as exc:
+                errors.append(exc)
+
+        node = PostgresDialect(postgres_dsn)
+        batch = node.connect()
+        try:
+            node.begin_write(batch, _SWEEP_KEY)
+            batch.execute("UPDATE artifact_versions SET state = state WHERE id = 'r'")
+            writing = threading.Thread(target=write)
+            writing.start()
+            until_it_waits(store, writing)
+            batch.execute("UPDATE artifact_versions SET state = state WHERE id = 'h'")
+        finally:
+            batch.rollback()
+            batch.close()
+            node.close()
+        writing.join()
+
+        assert errors == []
+        assert store.read_blob("s", staged_version) == data
+        assert store.get_artifact("r", 1).state == "superseded"
+
+    @staticmethod
+    def _blob_of(store, artifact_id: str) -> str | None:
+        conn = store._get_connection()
+        try:
+            row = conn.execute(
+                "SELECT blob_of FROM artifact_versions WHERE id = ? AND version = 1", (artifact_id,)
+            ).fetchone()
+        finally:
+            conn.close()
+        return row["blob_of"]
+
+    def test_a_holder_another_writer_has_locked_is_passed_over(self, store, postgres_dsn):
+        """Sharing never puts a writer in a wait it would not be in without it: the
+        version keeps its own bytes instead (third review, finding 2)."""
+        data = b"shared-bytes"
+        _ready(store, "h", "ph", data)
+        node = PostgresDialect(postgres_dsn)
+        writer = node.connect()
+        try:
+            writer.execute(
+                "UPDATE artifact_versions SET last_used_at = last_used_at WHERE id = 'h'"
+            )
+            finalizing = threading.Thread(target=_ready, args=(store, "r", "pr", data))
+            finalizing.start()
+            until_it_waits(store, finalizing)
+            waited = finalizing.is_alive()
+        finally:
+            writer.rollback()
+            writer.close()
+            node.close()
+        finalizing.join()
+
+        assert not waited, "the finalize waited for the holder another writer locked"
+        assert self._blob_of(store, "r") is None
+        assert store.read_blob("r", 1) == data
+
+    def test_two_versions_reading_one_holder_at_once_both_read_it(
+        self, store, postgres_dsn, tmp_path, monkeypatch
+    ):
+        """Readers share the holder's lock, so neither passes it over."""
+        data = b"shared-bytes"
+        _ready(store, "h", "ph", data)
+        other = _second_store(postgres_dsn, store.artifact_dir)
+        lock = ArtifactStore._lock_sharing
+
+        def another_meanwhile(self, conn, holder, key):
+            locked = lock(self, conn, holder, key)
+            if self is store:
+                _ready(other, "r2", "pr2", data)
+            return locked
+
+        monkeypatch.setattr(ArtifactStore, "_lock_sharing", another_meanwhile)
+        try:
+            _ready(store, "r1", "pr1", data)
+        finally:
+            monkeypatch.undo()
+            other.close()
+
+        assert self._blob_of(store, "r1") == self._blob_of(store, "r2") == "h@v=1"
+
+    def _building(self, store, artifact_id: str, provenance: str, data: bytes) -> int:
+        version = store.create_artifact(artifact_id, provenance, _spec())
+        store.write_blob(artifact_id, version, data)
+        return version
+
+    def _staged(self, store, artifact_id: str, provenance: str, data: bytes) -> StagedVersion:
+        version = self._building(store, artifact_id, provenance, data)
+        digest = hashlib.sha256(data).hexdigest()
+        return StagedVersion(artifact_id, version, "{}", 0, len(data), digest)
+
+    def test_two_reruns_of_one_id_share_the_row_they_supersede(self, store, monkeypatch):
+        """Each supersedes x@1, then shares it: the first's share is granted at once on
+        the row it holds, and the second waits for the first at the supersede, not
+        behind a share it holds itself (finding 1)."""
+        data = b"shared-bytes"
+        _ready(store, "x", "px", data)
+        v2, v3 = (self._building(store, "x", "px", data) for _ in range(2))
+
+        errors = first_paused(
+            store,
+            monkeypatch,
+            lambda: store.finalize_artifact("x", v2, "{}", 0, len(data)),
+            lambda: store.finalize_artifact("x", v3, "{}", 0, len(data)),
+            after="_lock_sharing",
+        )
+
+        assert errors == {}
+        assert store.find_by_provenance("px").version == v3
+        conn = store._get_connection()
+        try:
+            rows = conn.execute(
+                "SELECT version, blob_of FROM artifact_versions WHERE id = 'x' ORDER BY version"
+            ).fetchall()
+        finally:
+            conn.close()
+        assert [(row["version"], row["blob_of"]) for row in rows] == [
+            (1, None),
+            (v2, "x@v=1"),
+            (v3, "x@v=1"),
+        ]
+        assert store.read_blob("x", v3) == data
+
+    def test_a_rerun_and_another_id_promoted_on_its_provenance_never_deadlock(
+        self, store, monkeypatch
+    ):
+        """Finding 1, a finalize against finalize_canonical_together."""
+        data = b"shared-bytes"
+        _ready(store, "x", "p", data)
+        v2 = self._building(store, "x", "p", data)
+        staged = self._staged(store, "y", "p", data)
+
+        errors = first_paused(
+            store,
+            monkeypatch,
+            lambda: store.finalize_artifact("x", v2, "{}", 0, len(data)),
+            lambda: store.finalize_canonical_together([staged]),
+            after="_lock_sharing",
+        )
+
+        assert errors == {}
+        assert store.find_by_provenance("p").id == "y"
+        assert store.read_blob("x", v2) == data
+
+    def test_two_promotions_of_one_provenance_never_deadlock(self, store, monkeypatch):
+        """Finding 1, finalize_canonical_together against itself."""
+        data = b"shared-bytes"
+        _ready(store, "x", "p", data)
+        y, z = (self._staged(store, artifact_id, "p", data) for artifact_id in "yz")
+
+        errors = first_paused(
+            store,
+            monkeypatch,
+            lambda: store.finalize_canonical_together([y]),
+            lambda: store.finalize_canonical_together([z]),
+            after="_lock_sharing",
+        )
+
+        assert errors == {}
+        assert store.find_by_provenance("p").id == "z"
+
+    def test_a_promotion_and_a_finalize_of_one_row_never_deadlock(self, store, monkeypatch):
+        """Both lock the row they make ready before the row they supersede (finding 3)."""
+        _ready(store, "x", "p", b"old bytes")
+        data = b"new bytes!"
+        staged = self._staged(store, "x", "p", data)
+
+        errors = first_paused(
+            store,
+            monkeypatch,
+            lambda: store.finalize_canonical_together([staged]),
+            lambda: store.finalize_artifact("x", staged.version, "{}", 0, len(data)),
+            after="_equal_bytes",
+        )
+
+        assert errors == {}
+        assert store.find_by_provenance("p").version == staged.version
+        assert store.read_blob("x", staged.version) == data
+
+    def test_a_finalize_shares_only_after_waiting_on_a_promotion_s_index_entry(
+        self, store, monkeypatch
+    ):
+        """The promotion makes a@1 ready under P, then supersedes h@1 (Q); the finalize of
+        z@1 (P, h's bytes) waits on a@1's uncommitted unique-index entry. Had it shared h@1
+        before that wait, the supersede would wait on its share (fifth review, cycle A)."""
+        data = b"shared-bytes"
+        _ready(store, "h", "Q", data)
+        staged = [self._staged(store, "a", "P", b"a bytes"), self._staged(store, "c", "Q", b"c")]
+        z = self._building(store, "z", "P", data)
+
+        errors = first_paused(
+            store,
+            monkeypatch,
+            lambda: store.finalize_canonical_together(staged),
+            lambda: store.finalize_artifact("z", z, "{}", 0, len(data)),
+            before=lambda sql, params: "SET state = 'superseded'" in sql and "Q" in params,
+        )
+
+        assert errors == {}
+        assert store.find_by_provenance("P").id == "a"
+        assert store.get_artifact("z", z).state == "superseded"

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 import os
 import sqlite3
 import stat
@@ -43,6 +44,7 @@ from vestigo.store import (
     StagedVersion,
     _deletion_order,
     _Holds,
+    attempt_blob_id,
     get_artifact_store,
     reset_artifact_store,
 )
@@ -1387,7 +1389,7 @@ class TestRefreshSupersede:
         assert store.delete_artifact("art-1", 1)
 
         assert store.read_blob(reader, 1) == _ipc_bytes(10)
-        assert store.blob_store.blob_exists(reader, 1)
+        assert store.blob_exists(reader, 1)
         assert store.verify_artifacts() == []
         if hold == "alias":
             assert store.resolve_alias("model", "champion").version == 1
@@ -1489,7 +1491,7 @@ class TestRefreshSupersede:
         assert store.delete_artifact("art-1", 1)
 
         assert store.read_blob("art-2", 1) == _ipc_bytes(10)
-        assert store.blob_store.blob_exists("art-2", 1)
+        assert store.blob_exists("art-2", 1)
         assert store.verify_artifacts() == []
 
     @pytest.mark.parametrize("hold", ["publish", "pin"])
@@ -3630,6 +3632,39 @@ class TestDeleteAgainstADuplicateFinalize(_Racing):
         assert store.read_blob("p2", version) == _ipc_bytes(1)
         assert store.verify_artifacts() == []
 
+    def test_a_delete_before_the_duplicate_drops_its_own_blob_leaves_the_copy(
+        self, store, competitor, monkeypatch
+    ):
+        _finished(store, "c1", "dup")
+        version = store.create_artifact("p1", "dup")
+        store.write_blob("p1", version, _ipc_bytes(1))
+        delete = store.blob_store.delete_blob
+
+        def canonical_deleted_first(blob_id, blob_version):
+            if (blob_id, blob_version) == ("p1", version):
+                assert competitor.delete_artifact("c1", 1)
+            return delete(blob_id, blob_version)
+
+        # Between the duplicate's commit and its delete of the blob it no longer reads.
+        monkeypatch.setattr(store.blob_store, "delete_blob", canonical_deleted_first)
+        store.finalize_artifact("p1", version, "{}", None, 10)
+        monkeypatch.undo()
+
+        assert store.read_blob("p1", version) == _ipc_bytes(1)
+        assert store.verify_artifacts() == []
+
+    def test_a_refused_delete_leaves_no_copy_behind(self, store):
+        _finished(store, "c1", "dup")
+        _finished(store, "p1", "dup")
+        store.publish_artifact("c1", 1)
+        blobs = sorted(path.name for path in store.blob_store.blobs_dir.iterdir())
+
+        with pytest.raises(ValueError, match="is published"):
+            store.delete_artifact("c1", 1)
+
+        assert sorted(path.name for path in store.blob_store.blobs_dir.iterdir()) == blobs
+        assert _row(store, "p1", 1)["superseded_by"] == "c1@v=1"
+
 
 class TestTheGapRuleMidSweep(_Racing):
     """A name or a use landing on a lower version during a sweep keeps the id's top
@@ -4695,7 +4730,7 @@ class TestAVersionNumberIsNeverHandedOutTwice:
         assert store.delete_artifact("x", named)
         conn = sqlite3.connect(store.db_path)
         conn.execute("DROP TABLE artifact_high_water")
-        conn.execute("DELETE FROM schema_version WHERE version = 22")
+        conn.execute("DELETE FROM schema_version WHERE version >= 22")
         conn.commit()
         conn.close()
         store.close()
@@ -5450,3 +5485,672 @@ class TestProtectedAliasEvents:
 
         assert [e["action"] for e in acme] == ["alias_request_set", "alias_approved", "alias_set"]
         assert {e["artifact_id"] for e in acme} == {"acme-fig"}
+
+
+_SHARED = _ipc_bytes(3)  # the suite's validator reads every ready blob
+
+
+def _stored_once(store, artifact_id: str, provenance: str, data: bytes = _SHARED, **kwargs) -> int:
+    """A version of *artifact_id* holding *data*, finalized; its number."""
+    version = store.create_artifact(artifact_id, provenance, **kwargs)
+    store.write_blob(artifact_id, version, data)
+    store.finalize_artifact(artifact_id, version, "{}", None, len(data))
+    return version
+
+
+def _staged(store, artifact_id: str, provenance: str, data: bytes = _SHARED) -> StagedVersion:
+    """A building version of *artifact_id* with *data* written, staged to finalize together."""
+    version = store.create_artifact(artifact_id, provenance)
+    store.write_blob(artifact_id, version, data)
+    digest = hashlib.sha256(data).hexdigest()
+    return StagedVersion(artifact_id, version, "{}", None, len(data), digest)
+
+
+def _reads(store, artifact_id: str, version: int) -> tuple[str, str | None, str | None]:
+    """The version's state, the canonical it was overtaken by, and the blob key it reads."""
+    conn = store._get_connection()
+    try:
+        row = conn.execute(
+            "SELECT state, superseded_by, blob_of FROM artifact_versions "
+            "WHERE id = ? AND version = ?",
+            (artifact_id, version),
+        ).fetchone()
+    finally:
+        conn.close()
+    return row["state"], row["superseded_by"], row["blob_of"]
+
+
+def _own_blob(store, artifact_id: str, version: int) -> bool:
+    """Whether bytes are stored under the version's plain key."""
+    return store.blob_store.blob_exists(artifact_id, version)
+
+
+class _Crash(BaseException):
+    """A process dying where it is raised: nothing after it runs."""
+
+
+class TestEqualBytesAreStoredOnce(_Racing):
+    """A version made ready with bytes another version of its tenant stores reads them
+    under that one's blob key (``blob_of``) and keeps no copy; otherwise it is a version
+    like any other (strata#1831: a forced rerun or an aliased variable stored identical
+    bytes twice)."""
+
+    def test_a_forced_rerun_reads_the_first_run_s_bytes(self, store):
+        _stored_once(store, "x", "prov-x")
+        second = store.create_artifact("x", "prov-x")
+        store.write_blob("x", second, _SHARED)
+
+        result = store.finalize_artifact("x", second, "{}", None, len(_SHARED))
+
+        assert (result.id, result.version, result.state) == ("x", 2, "ready")
+        assert _reads(store, "x", 1) == ("superseded", None, None)
+        assert _reads(store, "x", 2) == ("ready", None, "x@v=1")
+        assert not _own_blob(store, "x", 2)
+        assert store.read_blob("x", 2) == _SHARED
+        assert store.blob_size("x", 2) == len(_SHARED)
+        assert store.blob_exists("x", 2)
+        assert store.stats()["total_bytes"] == len(_SHARED)
+        assert store.get_usage()["total_bytes"] == len(_SHARED)
+        assert store.garbage_collect(dry_run=True)["store_bytes"] == len(_SHARED)
+        assert store.verify_artifacts() == []
+        # A retry answers with the version itself.
+        again = store.finalize_artifact("x", second, "{}", None, len(_SHARED))
+        assert (again.id, again.version) == ("x", 2)
+
+    def test_outputs_finalized_together_share_equal_bytes(self, store):
+        staged = [_staged(store, artifact_id, f"prov-{artifact_id}") for artifact_id in "ab"]
+
+        store.finalize_canonical_together(staged[::-1])
+
+        # The later reads the earlier's, whatever the caller's order; never each other's.
+        assert _reads(store, "a", 1) == ("ready", None, None)
+        assert _reads(store, "b", 1) == ("ready", None, "a@v=1")
+        assert _own_blob(store, "a", 1) != _own_blob(store, "b", 1)
+        assert store.read_blob("a", 1) == store.read_blob("b", 1) == _SHARED
+        assert store.stats()["total_bytes"] == len(_SHARED)
+        assert store.verify_artifacts() == []
+
+    def test_a_version_staged_twice_is_refused(self, store):
+        """Else it would read its own bytes and delete them (review finding 5)."""
+        staged = _staged(store, "a", "prov-a")
+
+        with pytest.raises(ValueError, match="staged twice"):
+            store.finalize_canonical_together([staged, staged])
+
+        assert _reads(store, "a", 1) == ("building", None, None)
+        assert _own_blob(store, "a", 1)
+
+    def test_a_version_of_another_tenant_or_other_bytes_is_never_read(self, store):
+        _stored_once(store, "acme", "prov-acme", tenant="acme")
+        _stored_once(store, "globex", "prov-globex", tenant="globex")
+        _stored_once(store, "minted", "prov-minted", data=_ipc_bytes(4), minted=True)
+        _stored_once(store, "fresh", "prov-fresh", data=_ipc_bytes(4))
+        # The same digest claimed for another size, as a caller vouching for it might.
+        digest = hashlib.sha256(_SHARED).hexdigest()
+        sized = store.create_artifact("sized", "prov-sized", tenant="acme")
+        store.write_blob("sized", sized, _SHARED + b"!")
+        store.finalize_artifact("sized", sized, "{}", None, len(_SHARED) + 1, digest)
+        # No digest: nothing to match on, in one call or a later one.
+        blank = [_staged(store, artifact_id, f"prov-{artifact_id}") for artifact_id in ("b1", "b2")]
+        store.finalize_canonical_together([replace(item, content_sha256="") for item in blank])
+        for artifact_id in ("c1", "c2"):
+            item = _staged(store, artifact_id, f"prov-{artifact_id}")
+            store.finalize_artifact(artifact_id, 1, "{}", None, item.byte_size, content_sha256="")
+
+        for artifact_id in ("acme", "globex", "minted", "fresh", "sized", "b1", "b2", "c1", "c2"):
+            assert _reads(store, artifact_id, 1)[2] is None, artifact_id
+            assert _own_blob(store, artifact_id, 1), artifact_id
+
+    def test_a_row_with_no_recorded_digest_is_never_read(self, store):
+        _stored_once(store, "legacy", "prov-legacy")
+        conn = store._get_connection()
+        try:
+            conn.execute("UPDATE artifact_versions SET content_sha256 = NULL")
+            conn.commit()
+        finally:
+            conn.close()
+
+        _stored_once(store, "fresh", "prov-fresh")
+
+        assert _reads(store, "fresh", 1)[2] is None
+        assert _own_blob(store, "fresh", 1)
+
+    def test_the_key_outlives_the_version_that_stored_it(self, store):
+        """No chain: a third version reads the first's key once the first is gone, and the
+        bytes go with the last version reading them."""
+        _stored_once(store, "x", "prov-x")
+        _stored_once(store, "x", "prov-x")
+        assert store.delete_artifact("x", 1)
+        assert _own_blob(store, "x", 1)
+        assert store.read_blob("x", 2) == _SHARED
+
+        _stored_once(store, "y", "prov-y")
+        assert _reads(store, "y", 1)[2] == "x@v=1"
+
+        assert store.delete_artifact("x", 2)
+        assert store.read_blob("y", 1) == _SHARED
+        assert store.verify_artifacts() == []
+        assert store.delete_artifact("y", 1)
+        assert not _own_blob(store, "x", 1)
+
+    def test_a_duplicate_of_a_version_reading_another_s_bytes_reads_them_too(self, store):
+        _stored_once(store, "a", "prov-a")
+        _stored_once(store, "b", "prov-b")
+        assert _reads(store, "b", 1)[2] == "a@v=1"
+        duplicate = store.create_artifact("c", "prov-b")
+        store.write_blob("c", duplicate, _SHARED)
+
+        overtaken = store.finalize_artifact("c", duplicate, "{}", None, len(_SHARED))
+
+        assert (overtaken.id, overtaken.version) == ("b", 1)
+        assert _reads(store, "c", 1) == ("superseded", "b@v=1", None)
+        assert store.read_blob("c", 1) == _SHARED
+        again = store.finalize_artifact("c", duplicate, "{}", None, len(_SHARED))
+        assert (again.id, again.version) == ("b", 1)
+        # Its canonical's delete copies it the bytes, read under the key it read them by.
+        assert store.delete_artifact("b", 1)
+        assert store.read_blob("c", 1) == _SHARED
+        assert store.read_blob("a", 1) == _SHARED
+        assert store.verify_artifacts() == []
+
+    def test_a_retry_names_the_version_itself_not_one_with_its_bytes(self, store):
+        """Sharing bytes is not being overtaken (review finding 3)."""
+        _stored_once(store, "x", "prov-p")
+        store.retire_ready("x", 1)
+        version = store.create_artifact("y", "prov-p")
+        store.write_blob("y", version, _SHARED)
+        store.finalize_artifact("y", version, "{}", None, len(_SHARED))
+        assert _reads(store, "y", version) == ("ready", None, "x@v=1")
+        store.retire_ready("y", version)
+
+        again = store.finalize_and_set_name("y", version, "{}", None, len(_SHARED), name="n")
+
+        assert (again.id, again.version) == ("y", version)
+        resolved = store.resolve_name("n")
+        assert (resolved.id, resolved.version) == ("y", version)
+
+    def test_an_overtaken_version_still_names_its_canonical(self, store):
+        _stored_once(store, "x", "prov-p")
+        _stored_once(store, "x", "prov-p")
+        version = store.create_artifact("y", "prov-p")
+        store.write_blob("y", version, _SHARED)
+
+        first = store.finalize_artifact("y", version, "{}", None, len(_SHARED))
+        again = store.finalize_and_set_name("y", version, "{}", None, len(_SHARED), name="n")
+
+        assert (first.id, first.version) == (again.id, again.version) == ("x", 2)
+        resolved = store.resolve_name("n")
+        assert (resolved.id, resolved.version) == ("x", 2)
+
+    def test_reading_the_bytes_keeps_nothing_else_of_their_first_version(self, store):
+        """A version reading another's bytes holds neither it nor its inputs (review
+        finding 2), and its reads are its own uses."""
+        up = _stored_once(store, "up", "prov-up-1", _ipc_bytes(5))
+        reads_up = {f"vestigo://artifact/up@v={up}": f"up@v={up}"}
+        _stored_once(store, "down", "prov-down-1", input_versions=reads_up)
+        _stored_once(store, "up", "prov-up-2", _ipc_bytes(6))
+        reads_up2 = {"vestigo://artifact/up@v=2": "up@v=2"}
+        _stored_once(store, "down", "prov-down-2", _ipc_bytes(7), input_versions=reads_up2)
+        _stored_once(store, "z", "prov-z")  # down@v=1's bytes
+        assert _reads(store, "z", 1)[2] == "down@v=1"
+        _idle_everything(store)
+        assert store.read_blob("z", 1) == _SHARED
+
+        store.garbage_collect(keep_superseded=0, min_idle_seconds=3600)
+
+        assert store.get_artifact("down", 1) is None
+        assert store.get_artifact("up", 1) is None
+        assert store.read_blob("z", 1) == _SHARED
+        assert store.verify_artifacts() == []
+
+    def test_a_sweep_takes_no_version_its_policy_did_not_choose(self, store):
+        """An idle version whose bytes a recently used one reads goes alone, its bytes
+        staying for the reader (review finding 4)."""
+        _stored_once(store, "x", "prov-p")
+        store.retire_ready("x", 1)
+        _stored_once(store, "x", "prov-x2", _ipc_bytes(4))
+        _stored_once(store, "y", "prov-p")
+        _stored_once(store, "y", "prov-y2", _ipc_bytes(5))
+        assert _reads(store, "y", 1) == ("ready", None, "x@v=1")
+        _used_ago(store, "x", 10 * 86400, version=1)
+
+        result = store.garbage_collect(max_idle_days=1)
+
+        assert result["deleted_count"] == 1
+        assert result["deleted_bytes"] == 0  # y@v=1 still reads them
+        assert store.get_artifact("x", 1) is None
+        assert store.read_blob("y", 1) == _SHARED
+        assert store.verify_artifacts() == []
+
+    def test_a_sweep_frees_a_key_with_its_last_reader(self, store):
+        _stored_once(store, "x", "prov-x")
+        _stored_once(store, "x", "prov-x")
+        _stored_once(store, "x", "prov-x3", _ipc_bytes(4))
+        _idle_everything(store)
+
+        planned = store.garbage_collect(max_idle_days=0, dry_run=True)
+        result = store.garbage_collect(max_idle_days=0)
+
+        assert planned["deleted_bytes"] == result["deleted_bytes"] == len(_SHARED)
+        assert result["deleted_count"] == 2
+        assert not _own_blob(store, "x", 1)
+        assert store.verify_artifacts() == []
+
+    def test_the_byte_cap_skips_a_version_whose_bytes_stay(self, store):
+        """The cap counts a key freed only with every version reading it: one whose
+        reader stays frees nothing, so the sweep goes on to one that does (review
+        finding 6)."""
+        _stored_once(store, "a", "prov-a")
+        _stored_once(store, "a", "prov-a")  # a@v=2, current, reads a@v=1's bytes
+        _stored_once(store, "b", "prov-b1", _ipc_bytes(4))
+        _stored_once(store, "b", "prov-b2", _ipc_bytes(5))
+        _used_ago(store, "a", 300, version=1)
+        _used_ago(store, "b", 200, version=1)
+        sizes = len(_SHARED) + len(_ipc_bytes(4)) + len(_ipc_bytes(5))
+        assert store.stats()["total_bytes"] == sizes
+
+        result = store.garbage_collect(max_bytes=sizes - 1)
+
+        assert {v for v in (1, 2) if store.get_artifact("a", v)} == {1, 2}
+        assert store.get_artifact("b", 1) is None
+        assert result["deleted_bytes"] == len(_ipc_bytes(4))
+        assert store.stats()["total_bytes"] == sizes - len(_ipc_bytes(4))
+
+    def test_the_byte_cap_evicts_a_key_s_readers_together(self, store):
+        _stored_once(store, "a", "prov-a")
+        _stored_once(store, "a", "prov-a")
+        _stored_once(store, "a", "prov-a3", _ipc_bytes(4))
+        _used_ago(store, "a", 300, version=1)
+        _used_ago(store, "a", 200, version=2)
+
+        result = store.garbage_collect(max_bytes=len(_ipc_bytes(4)) + 1)
+
+        assert [v for v in (1, 2, 3) if store.get_artifact("a", v)] == [3]
+        assert result["deleted_bytes"] == len(_SHARED)
+        assert not _own_blob(store, "a", 1)
+
+    def test_the_byte_cap_counts_a_shared_key_once(self, store):
+        """Evicting a key's two readers frees its bytes once, so the sweep goes on."""
+        _stored_once(store, "a", "prov-a")
+        _stored_once(store, "a", "prov-a")
+        _stored_once(store, "a", "prov-a3", _ipc_bytes(5))
+        _stored_once(store, "b", "prov-b1", _ipc_bytes(4))
+        _stored_once(store, "b", "prov-b2", _ipc_bytes(6))
+        _used_ago(store, "a", 300, version=1)
+        _used_ago(store, "a", 200, version=2)
+        _used_ago(store, "b", 100, version=1)
+        shared, rest = len(_SHARED), len(_ipc_bytes(4)) + len(_ipc_bytes(5)) + len(_ipc_bytes(6))
+        # 80% of the cap lies between the store less the key once and less it twice.
+        cap = math.ceil((rest - shared // 2) / 0.8)
+        assert rest - shared < int(cap * 0.8) < rest < shared + rest
+
+        store.garbage_collect(max_bytes=cap)
+
+        assert [v for v in (1, 2, 3) if store.get_artifact("a", v)] == [3]
+        assert store.get_artifact("b", 1) is None
+
+    def test_a_count_by_prefix_counts_a_key_once(self, store):
+        _stored_once(store, "hidden", "prov-hidden")
+        _stored_once(store, "shown", "prov-shown")
+
+        assert store.stats(exclude_id_prefix="hidden")["total_bytes"] == len(_SHARED)
+        assert store.stats(exclude_id_prefix="shown")["total_bytes"] == len(_SHARED)
+        assert store.stats()["total_bytes"] == len(_SHARED)
+
+    @pytest.mark.parametrize("together", [False, True], ids=["finalize", "together"])
+    def test_a_delete_of_the_last_holder_waits_while_a_version_comes_to_read_it(
+        self, store, competitor, monkeypatch, together
+    ):
+        _stored_once(store, "a", "prov-a")
+        refused = []
+        lock = ArtifactStore._lock_sharing
+
+        def delete_meanwhile(self, conn, holder, key):
+            locked = lock(self, conn, holder, key)
+            try:
+                competitor.delete_artifact(*holder)
+            except competitor.dialect.operational_error as exc:
+                refused.append(exc)
+            return locked
+
+        monkeypatch.setattr(ArtifactStore, "_lock_sharing", delete_meanwhile)
+        staged = _staged(store, "b", "prov-b")
+        if together:
+            store.finalize_canonical_together([staged])
+        else:
+            store.finalize_artifact("b", 1, "{}", None, len(_SHARED))
+        monkeypatch.undo()
+
+        assert len(refused) == 1, "the version holding the bytes was not locked"
+        assert _reads(store, "b", 1)[2] == "a@v=1"
+        assert store.delete_artifact("a", 1)
+        assert store.read_blob("b", 1) == _SHARED
+        assert store.verify_artifacts() == []
+
+    @pytest.mark.parametrize("together", [False, True], ids=["finalize", "together"])
+    def test_bytes_deleted_since_the_look_are_not_read(
+        self, store, competitor, monkeypatch, together
+    ):
+        if store.dialect.name == "sqlite":
+            pytest.skip("it looks under SQLite's write lock, which no delete gets past")
+        _stored_once(store, "a", "prov-a")
+        look = ArtifactStore._equal_bytes
+
+        def deleted_after_the_look(conn, *args):
+            found = look(conn, *args)
+            if found is not None and competitor.get_artifact(*found[0]) is not None:
+                assert competitor.delete_artifact(*found[0])
+            return found
+
+        monkeypatch.setattr(ArtifactStore, "_equal_bytes", staticmethod(deleted_after_the_look))
+        staged = _staged(store, "b", "prov-b")
+        if together:
+            store.finalize_canonical_together([staged])
+        else:
+            store.finalize_artifact("b", 1, "{}", None, len(_SHARED))
+        monkeypatch.undo()
+
+        assert _reads(store, "b", 1) == ("ready", None, None)
+        assert store.read_blob("b", 1) == _SHARED
+        assert not _own_blob(store, "a", 1)
+        assert store.verify_artifacts() == []
+
+    def test_a_key_read_by_a_delete_s_check_goes_with_the_other_reader_deleted_meanwhile(
+        self, store, competitor, monkeypatch
+    ):
+        """The first delete's check still sees the other reader; the other's delete
+        commits and checks after it, finds none, and frees the key."""
+        _stored_once(store, "a", "prov-a")
+        _stored_once(store, "b", "prov-b")  # reads a@v=1's bytes
+        sharing = ArtifactStore._sharing
+        seen = []
+
+        def other_deleted_after_the_look(conn, key):
+            readers = sharing(conn, key)
+            if not seen:
+                seen.append(readers)
+                assert competitor.delete_artifact("b", 1)
+            return readers
+
+        monkeypatch.setattr(ArtifactStore, "_sharing", staticmethod(other_deleted_after_the_look))
+        assert store.delete_artifact("a", 1)
+        monkeypatch.undo()
+
+        assert seen == [[("b", 1)]]
+        assert not _own_blob(store, "a", 1)
+
+    def test_two_deletes_committed_before_either_check_free_the_key(
+        self, store, competitor, monkeypatch
+    ):
+        _stored_once(store, "a", "prov-a")
+        _stored_once(store, "b", "prov-b")  # reads a@v=1's bytes
+        drop = ArtifactStore._drop_unread
+        freed = []
+
+        def other_deleted_first(self, keys):
+            if self is store:
+                assert competitor.delete_artifact("b", 1)
+            freed.append(drop(self, keys))
+            return freed[-1]
+
+        monkeypatch.setattr(ArtifactStore, "_drop_unread", other_deleted_first)
+        assert store.delete_artifact("a", 1)
+        monkeypatch.undo()
+
+        assert not _own_blob(store, "a", 1)
+        assert ("a", 1) in freed[0]  # the other delete's check, which ran first
+
+    @pytest.mark.parametrize("together", [False, True], ids=["finalize", "together"])
+    def test_a_failed_delete_of_its_own_bytes_only_orphans_them(self, store, monkeypatch, together):
+        _stored_once(store, "a", "prov-a")
+        staged = _staged(store, "b", "prov-b")
+
+        def refuse(*_args):
+            raise OSError("the disk said no")
+
+        monkeypatch.setattr(store.blob_store, "delete_blob", refuse)
+        if together:
+            (result,) = store.finalize_canonical_together([staged])
+        else:
+            result = store.finalize_artifact("b", 1, "{}", None, len(_SHARED))
+        monkeypatch.undo()
+
+        assert (result.id, result.state) == ("b", "ready")
+        assert _reads(store, "b", 1)[2] == "a@v=1"
+        assert _own_blob(store, "b", 1)  # orphaned, never read
+        assert store.read_blob("b", 1) == _SHARED
+        assert store.verify_artifacts() == []
+        # The sweep that takes it takes the orphan too, and leaves the bytes it read.
+        store.retire_ready("b", 1)
+        _stored_once(store, "b", "prov-b2", _ipc_bytes(4))
+        store.garbage_collect(collectable=[("b", 1)])
+        assert not _own_blob(store, "b", 1)
+        assert store.read_blob("a", 1) == _SHARED
+
+    @pytest.mark.parametrize("together", [False, True], ids=["finalize", "together"])
+    def test_a_crash_before_its_own_bytes_go_leaves_a_readable_store(
+        self, store, monkeypatch, together
+    ):
+        _stored_once(store, "a", "prov-a")
+        staged = _staged(store, "b", "prov-b")
+
+        def crash(*_args):
+            raise _Crash
+
+        monkeypatch.setattr(store.blob_store, "delete_blob", crash)
+        with pytest.raises(_Crash):
+            if together:
+                store.finalize_canonical_together([staged])
+            else:
+                store.finalize_artifact("b", 1, "{}", None, len(_SHARED))
+        monkeypatch.undo()
+
+        assert _reads(store, "b", 1) == ("ready", None, "a@v=1")
+        assert store.read_blob("b", 1) == _SHARED
+        assert store.verify_artifacts() == []
+
+    @pytest.mark.parametrize("source", ["bytes", "file"])
+    def test_an_import_whose_bytes_are_not_its_digest_is_refused(self, store, tmp_path, source):
+        """Its digest is how another version comes to read its bytes (review finding 8)."""
+        record = _record("imported", 1, "prov-imported", content_sha256="0" * 64, byte_size=3)
+        blob = _SHARED
+        if source == "file":
+            blob = tmp_path / "upload"
+            blob.write_bytes(_SHARED)
+
+        with pytest.raises(ValueError, match="hash to"):
+            store.import_artifact(record, blob)
+
+        assert store.get_artifact("imported", 1) is None
+        right = replace(record, content_sha256=hashlib.sha256(_SHARED).hexdigest())
+        assert store.import_artifact(right, blob).written
+        assert store.verify_artifacts() == []
+
+    def test_an_import_with_no_digest_records_its_bytes_one(self, store, tmp_path):
+        upload = tmp_path / "upload"
+        upload.write_bytes(_SHARED)
+
+        store.import_artifact(_record("imported", 1, "prov-imported", byte_size=3), upload)
+
+        imported = store.get_artifact("imported", 1)
+        assert imported.content_sha256 == hashlib.sha256(_SHARED).hexdigest()
+
+    def test_bytes_under_an_attempt_s_key_are_never_read(self, store):
+        """The attempt's signed upload URL may write its key until the window closes,
+        which the store cannot see (second review, finding 3)."""
+        attempt = "a" * 32
+        built = store.create_artifact("built", "prov-built")
+        store.write_blob("built", built, _SHARED, attempt=attempt)
+        store.finalize_and_set_name("built", built, "{}", None, len(_SHARED), blob_attempt=attempt)
+
+        _stored_once(store, "cell", "prov-cell")
+        _stored_once(store, "late", "prov-late")
+
+        assert _reads(store, "cell", 1)[2] is None
+        assert _own_blob(store, "cell", 1)
+        # The lowest version whose key nothing writes, not the lowest one.
+        assert _reads(store, "late", 1)[2] == "cell@v=1"
+
+    def test_an_attempt_s_bytes_a_version_reads_are_kept(self, store):
+        attempt, lost = "a" * 32, "b" * 32
+        version = store.create_artifact("x", "prov-x")
+        store.write_blob("x", version, _SHARED, attempt=attempt)
+        store.write_blob("x", version, b"partial", attempt=lost)
+        store.finalize_and_set_name("x", version, "{}", None, len(_SHARED), blob_attempt=attempt)
+
+        store.delete_attempt_blob("x", version, attempt)
+        store.delete_attempt_blob("x", version, lost)
+
+        assert store.read_blob("x", version) == _SHARED
+        assert not store.blob_store.blob_exists(attempt_blob_id("x", lost), version)
+
+    @pytest.mark.parametrize("then", ["cleanup_failed", "fill"])
+    def test_a_failed_row_at_a_deleted_reader_s_number_takes_no_bytes_read(self, store, then):
+        """A failed x@v=1 imported after x@v=1 went names the key y still reads
+        (second review, finding 1)."""
+        _stored_once(store, "x", "prov-x")
+        _stored_once(store, "y", "prov-y")
+        record = store.get_artifact("x", 1)
+        assert store.delete_artifact("x", 1)
+        store.import_artifact(replace(record, state="failed", content_sha256=None), None)
+
+        if then == "cleanup_failed":
+            assert store.cleanup_failed(max_age_seconds=0) == 1
+        else:
+            store.import_artifact(record, _SHARED)
+
+        assert store.read_blob("y", 1) == _SHARED
+        assert store.verify_artifacts() == []
+
+    def test_a_sweep_frees_what_a_pointer_holds_when_claimed(self, store, competitor, monkeypatch):
+        """The canonical's delete since the selection gave the pointer a copy of its own,
+        which goes with it (second review, finding 2)."""
+        _stored_once(store, "c", "dup")
+        _stored_once(store, "p", "dup")  # overtaken: reads c@v=1's bytes
+        copies = []
+        reclaim = ArtifactStore._reclaim_blob
+
+        def recorded(self, *args):
+            copies.append(reclaim(self, *args))
+            return copies[-1]
+
+        def canonical_deleted(*args, **kwargs):
+            if not copies:
+                assert competitor.delete_artifact("c", 1)
+            return _deletion_order(*args, **kwargs)
+
+        monkeypatch.setattr(ArtifactStore, "_reclaim_blob", recorded)
+        monkeypatch.setattr(store_module, "_deletion_order", canonical_deleted)
+        result = store.garbage_collect(collectable=[("p", 1)])
+
+        assert store.get_artifact("p", 1) is None
+        assert len(copies) == 1
+        assert not store.blob_store.blob_exists(attempt_blob_id("p", copies[0]), 1)
+        assert result["deleted_bytes"] == len(_SHARED)
+
+    def test_the_byte_cap_takes_a_key_s_readers_together_or_not_at_all(self, store):
+        """The pointer rule keeps the canonical, so the other reader of its bytes stays
+        too: alone it frees nothing (second review, finding 4)."""
+        _stored_once(store, "c", "dup")
+        _stored_once(store, "p", "dup")  # a pointer at c@v=1, used just now
+        _stored_once(store, "r", "prov-r")  # reads c@v=1's bytes
+        for artifact_id in ("c", "r"):
+            _used_ago(store, artifact_id, 10_000)
+        sweep = {"max_bytes": 1, "collect_latest": True, "min_idle_seconds": 100}
+
+        assert store.garbage_collect(dry_run=True, **sweep)["collected"] == []
+        assert store.garbage_collect(**sweep)["deleted_count"] == 0
+        assert all(store.get_artifact(artifact_id, 1) for artifact_id in ("c", "p", "r"))
+
+    def test_an_import_repairs_lost_bytes_of_a_row_with_an_empty_digest(self, store):
+        """'' is no digest, as NULL is (second review, finding 5)."""
+        version = store.create_artifact("x", "prov-x")
+        store.write_blob("x", version, _SHARED)
+        store.finalize_artifact("x", version, "{}", None, len(_SHARED), content_sha256="")
+        store.blob_store.delete_blob("x", version)
+
+        store.import_artifact(store.get_artifact("x", version), _SHARED)
+
+        assert store.read_blob("x", version) == _SHARED
+
+    def test_a_sweep_looks_a_key_up_once_however_many_readers_go(self, store, monkeypatch):
+        """Second review, finding 6."""
+        for artifact_id in ("a", "b", "c"):
+            _stored_once(store, artifact_id, f"prov-{artifact_id}")
+        looked: list[str] = []
+        sharing = ArtifactStore._sharing
+
+        def counted(conn, key):
+            looked.append(key)
+            return sharing(conn, key)
+
+        monkeypatch.setattr(ArtifactStore, "_sharing", staticmethod(counted))
+        store.garbage_collect(collectable=[("a", 1), ("b", 1), ("c", 1)])
+
+        assert looked.count("a@v=1") == 1
+        assert not _own_blob(store, "a", 1)
+
+    def test_an_earlier_output_is_held_before_a_later_one_comes_to_read_its_bytes(
+        self, store, competitor, monkeypatch
+    ):
+        """A delete of the first row cannot land between the call's look and its write,
+        leaving the second ready with no bytes (third review, finding 1): an earlier
+        output is a holder only once this call's UPDATE made it ready, and holds it."""
+        first = _staged(store, "x", "prov-x")
+        second = _staged(store, "y", "prov-y")  # reads x@v=1's bytes
+        look = ArtifactStore._equal_bytes
+        refused = []
+
+        def delete_meanwhile(conn, *args):
+            if not refused:
+                try:
+                    refused.append(competitor.delete_artifact("x", 1))
+                except competitor.dialect.operational_error as exc:
+                    refused.append(exc)
+            return look(conn, *args)
+
+        monkeypatch.setattr(ArtifactStore, "_equal_bytes", staticmethod(delete_meanwhile))
+        store.finalize_canonical_together([first, second])
+        monkeypatch.undo()
+
+        assert isinstance(refused[0], Exception), "the staged row was not locked"
+        assert _reads(store, "y", 1) == ("ready", None, "x@v=1")
+        assert store.read_blob("y", 1) == _SHARED
+
+    def test_the_byte_cap_still_takes_a_manifest_whose_file_a_pointer_keeps(self, store):
+        """Only a key's readers go together or not at all: a folder's manifest goes
+        without the file its pointer keeps (third review, finding 3)."""
+        _stored_once(store, "f", "prov-f")
+        _stored_once(store, "m", "prov-m", _ipc_bytes(4), requires=[("f", 1)])
+        _stored_once(store, "p", "prov-f")  # a pointer at f@v=1, used just now
+        for artifact_id in ("f", "m"):
+            _used_ago(store, artifact_id, 10_000)
+        sweep = {"max_bytes": 1, "collect_latest": True, "min_idle_seconds": 100}
+
+        planned = store.garbage_collect(dry_run=True, **sweep)["collected"]
+        store.garbage_collect(**sweep)
+
+        assert [(c["artifact_id"], c["version"]) for c in planned] == [("m", 1)]
+        assert [a for a in ("f", "m", "p") if store.get_artifact(a, 1)] == ["f", "p"]
+
+    def test_a_sweep_counts_only_bytes_it_deleted(self, store, monkeypatch):
+        """Third review, finding 5."""
+        _stored_once(store, "x", "prov-x")
+
+        def refuse(*_args):
+            raise OSError("the disk said no")
+
+        monkeypatch.setattr(store.blob_store, "delete_blob", refuse)
+        result = store.garbage_collect(collectable=[("x", 1)], collect_latest=True)
+        monkeypatch.undo()
+
+        assert (result["deleted_count"], result["deleted_bytes"]) == (1, 0)
+
+    def test_a_sweep_counts_no_bytes_already_gone(self, store):
+        """Fourth review, nit 4: a delete of an absent blob frees nothing."""
+        _stored_once(store, "x", "prov-x")
+        assert store.blob_store.delete_blob("x", 1)
+
+        result = store.garbage_collect(collectable=[("x", 1)], collect_latest=True)
+
+        assert (result["deleted_count"], result["deleted_bytes"]) == (1, 0)

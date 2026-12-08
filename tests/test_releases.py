@@ -19,6 +19,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 import pytest
+from race_helpers import first_paused
 
 from vestigo.build_store import BuildState, BuildStore
 from vestigo.operations import (
@@ -1823,3 +1824,296 @@ class TestCheckpointRetention:
         # Only the current attempt's origin is spared: a fenced attempt releases nothing.
         _resume(ledger, build_id, "a3", from_release=third.release.release_id)
         assert ledger.releases.collectable_checkpoints() == rows(first, second)
+
+
+class TestEqualBytesInARelease:
+    """An accepted output whose bytes another version stores reads them there
+    (``blob_of``), and its own are deleted once the release commits."""
+
+    @staticmethod
+    def _reads(ledger: Ledger, artifact_id: str, version: int) -> tuple[str | None, bool]:
+        """The blob key the version reads, and whether bytes sit under its own key."""
+        conn = ledger.store._get_connection()
+        try:
+            row = conn.execute(
+                "SELECT blob_of FROM artifact_versions WHERE id = ? AND version = ?",
+                (artifact_id, version),
+            ).fetchone()
+        finally:
+            conn.close()
+        return row["blob_of"], ledger.store.blob_store.blob_exists(artifact_id, version)
+
+    @staticmethod
+    def _output(ledger: Ledger, release, name: str, data: bytes) -> StagedVersion:
+        artifact_id = f"{release.build_id}-{name}"
+        version = ledger.store.create_artifact(
+            artifact_id,
+            checkpoint_output_key(PARENT, release.build_id, release.sequence, name),
+            SPEC,
+            computation_key=PARENT,
+            release_id=release.release_id,
+        )
+        ledger.store.write_blob(artifact_id, version, data)
+        return _staged_row(artifact_id, version, data)
+
+    def test_two_outputs_with_one_object_store_it_once(self, ledger: Ledger):
+        release = ledger.releases.prepare(_build(ledger), "a1", "checkpoint")
+        data = b"one model kept as two variables"
+        staged = [self._output(ledger, release, name, data) for name in ("grid", "best")]
+
+        bundle = ledger.releases.accept(release.release_id, staged)
+
+        reads = {(v.id, v.version): self._reads(ledger, v.id, v.version) for v in bundle.outputs}
+        [holder] = [key for key, (blob_of, _) in reads.items() if blob_of is None]
+        for key, (blob_of, own_bytes) in reads.items():
+            if key != holder:
+                assert (blob_of, own_bytes) == (f"{holder[0]}@v={holder[1]}", False)
+            assert ledger.store.read_blob(*key) == data
+        assert reads[holder][1]
+        assert {v.state for v in bundle.outputs} == {"ready"}
+
+    def test_an_output_reads_a_version_stored_before_its_release(self, ledger: Ledger):
+        data = b"weights nobody changed"
+        _value(ledger, "earlier", "prov-earlier", data)
+        release = ledger.releases.prepare(_build(ledger), "a1", "checkpoint")
+        staged = self._output(ledger, release, "model", data)
+
+        ledger.releases.accept(release.release_id, [staged])
+
+        assert self._reads(ledger, staged.artifact_id, staged.version) == ("earlier@v=1", False)
+        assert ledger.store.read_blob(staged.artifact_id, staged.version) == data
+
+    def test_an_output_staged_twice_is_refused(self, ledger: Ledger):
+        """Else it would read its own bytes and delete them (review finding 5)."""
+        release = ledger.releases.prepare(_build(ledger), "a1", "checkpoint")
+        data = b"one output"
+        staged = self._output(ledger, release, "model", data)
+
+        with pytest.raises(ValueError, match="staged twice"):
+            ledger.releases.accept(release.release_id, [staged, staged])
+
+        assert _state(ledger, staged) == "building"
+        assert ledger.store.blob_store.blob_exists(staged.artifact_id, staged.version)
+
+    def test_an_acceptance_and_a_finalize_reading_one_holder_never_deadlock(
+        self, postgres_store, monkeypatch
+    ):
+        """The acceptance locks its output's id, then comes to read a holder; a finalize of
+        a newer version of that id reads the holder, then waits for the id. Neither waits
+        for the holder (third review, finding 2)."""
+        store = postgres_store
+        clock = Clock()
+        builds = BuildStore(store.db_path, dialect=store.dialect, clock=clock)
+        ledger = Ledger(store, builds, ReleaseStore(store, builds, clock=clock), clock)
+        data = b"same bytes everywhere"
+        _value(ledger, "h", "prov-h", data)
+        release = ledger.releases.prepare(_build(ledger), "a1", "checkpoint")
+        key = checkpoint_output_key(PARENT, release.build_id, release.sequence, "m")
+        v1 = store.create_artifact(
+            "x", key, SPEC, computation_key=PARENT, release_id=release.release_id
+        )
+        store.write_blob("x", v1, data)
+        v2 = store.create_artifact("x", "prov-x-plain", SPEC)
+        store.write_blob("x", v2, data)
+        locked, go = threading.Event(), threading.Event()
+        overtaken = ReleaseStore._overtaken
+
+        def paused(self, conn, staged):
+            result = overtaken(self, conn, staged)
+            locked.set()
+            go.wait(30)
+            return result
+
+        monkeypatch.setattr(ReleaseStore, "_overtaken", paused)
+        errors: dict[str, BaseException] = {}
+
+        def run(name: str, call: Callable[[], object]) -> None:
+            try:
+                call()
+            except BaseException as exc:  # noqa: BLE001
+                errors[name] = exc
+
+        accept = threading.Thread(
+            target=run,
+            args=(
+                "accept",
+                lambda: ledger.releases.accept(release.release_id, [_staged_row("x", v1, data)]),
+            ),
+        )
+        accept.start()
+        assert locked.wait(30)
+        finalize = threading.Thread(
+            target=run,
+            args=("finalize", lambda: store.finalize_artifact("x", v2, "{}", None, len(data))),
+        )
+        finalize.start()
+        probe = store._get_connection()
+        try:
+            deadline = time.monotonic() + 30
+            while finalize.is_alive():
+                assert time.monotonic() < deadline, "the finalize never came to wait"
+                waiting = probe.execute("SELECT count(*) AS n FROM pg_locks WHERE NOT granted")
+                n = waiting.fetchone()["n"]
+                probe.commit()
+                if n:
+                    break
+                finalize.join(timeout=0.05)
+        finally:
+            probe.close()
+        go.set()
+        accept.join(60)
+        finalize.join(60)
+
+        assert errors == {}
+        assert ledger.store.read_blob("x", v1) == data
+        assert ledger.store.read_blob("x", v2) == data
+
+    @staticmethod
+    def _accepting_x_at_1(postgres_store) -> tuple[Ledger, Callable[[], object]]:
+        """x@1, a checkpoint's output, and its acceptance, which locks x's versions
+        from 1 up (``_overtaken``)."""
+        store = postgres_store
+        clock = Clock()
+        builds = BuildStore(store.db_path, dialect=store.dialect, clock=clock)
+        ledger = Ledger(store, builds, ReleaseStore(store, builds, clock=clock), clock)
+        release = ledger.releases.prepare(_build(ledger), "a1", "checkpoint")
+        key = checkpoint_output_key(PARENT, release.build_id, release.sequence, "m")
+        v1 = store.create_artifact(
+            "x", key, SPEC, computation_key=PARENT, release_id=release.release_id
+        )
+        store.write_blob("x", v1, b"accepted bytes")
+        row = _staged_row("x", v1, b"accepted bytes")
+        return ledger, lambda: ledger.releases.accept(release.release_id, [row])
+
+    def test_an_acceptance_and_a_refresh_of_a_higher_version_never_deadlock(
+        self, postgres_store, monkeypatch
+    ):
+        """The refresh of x@3 supersedes x@2, then makes x@3 ready, as every finalize
+        always has; locking x@3 first would meet the acceptance's x@1..x@3 in a cycle
+        (fifth review, cycle B)."""
+        store = postgres_store
+        ledger, accept = self._accepting_x_at_1(store)
+        _value(ledger, "x", "P", b"two")
+        v3 = store.create_artifact("x", "P", SPEC)
+        store.write_blob("x", v3, b"three")
+
+        errors = first_paused(
+            store,
+            monkeypatch,
+            lambda: store.finalize_artifact("x", v3, "{}", None, 5),
+            accept,
+            before=lambda sql, params: "SET state = 'superseded'" in sql,
+        )
+
+        assert set(errors) == {"second"}
+        assert isinstance(errors["second"], ReleaseOvertaken)
+        assert store.find_by_provenance("P").version == v3
+
+    def test_an_acceptance_and_a_promotion_of_a_higher_version_never_deadlock(
+        self, postgres_store, monkeypatch
+    ):
+        """The same with finalize_canonical_together: it reads its staged row unlocked
+        and locks it only at its UPDATE, after the supersede (fifth review)."""
+        store = postgres_store
+        ledger, accept = self._accepting_x_at_1(store)
+        _value(ledger, "x", "P", b"two")
+        v3 = store.create_artifact("x", "P", SPEC)
+        store.write_blob("x", v3, b"three")
+
+        errors = first_paused(
+            store,
+            monkeypatch,
+            lambda: store.finalize_canonical_together([_staged_row("x", v3, b"three")]),
+            accept,
+            before=lambda sql, params: "SET state = 'superseded'" in sql,
+        )
+
+        assert set(errors) == {"second"}
+        assert isinstance(errors["second"], ReleaseOvertaken)
+        assert store.find_by_provenance("P").version == v3
+
+    def test_an_acceptance_and_a_finalize_of_a_lower_version_never_deadlock(
+        self, postgres_store, monkeypatch
+    ):
+        """The finalize of x@2 locks its row before it shares x@3's bytes, so an
+        acceptance of x@1, locking x@1 up to x@3, waits for it at x@2 (fourth review,
+        finding 2); it then finds x@2 newer and is overtaken."""
+        store = postgres_store
+        clock = Clock()
+        builds = BuildStore(store.db_path, dialect=store.dialect, clock=clock)
+        ledger = Ledger(store, builds, ReleaseStore(store, builds, clock=clock), clock)
+        data = b"same bytes everywhere"
+        release = ledger.releases.prepare(_build(ledger), "a1", "checkpoint")
+        key = checkpoint_output_key(PARENT, release.build_id, release.sequence, "m")
+        v1 = store.create_artifact(
+            "x", key, SPEC, computation_key=PARENT, release_id=release.release_id
+        )
+        store.write_blob("x", v1, b"accepted bytes")
+        v2 = store.create_artifact("x", "prov-x2", SPEC)
+        store.write_blob("x", v2, data)
+        v3 = store.create_artifact("x", "prov-x3", SPEC)
+        store.write_blob("x", v3, data)
+        store.finalize_artifact("x", v3, "{}", None, len(data))
+        shared, go = threading.Event(), threading.Event()
+        lock = ArtifactStore._lock_sharing
+
+        def paused(self, conn, holder, blob_key):
+            got = lock(self, conn, holder, blob_key)
+            shared.set()
+            go.wait(30)
+            return got
+
+        monkeypatch.setattr(ArtifactStore, "_lock_sharing", paused)
+        errors: dict[str, BaseException] = {}
+
+        def run(name: str, call: Callable[[], object]) -> None:
+            try:
+                call()
+            except BaseException as exc:  # noqa: BLE001
+                errors[name] = exc
+
+        finalize = threading.Thread(
+            target=run,
+            args=("finalize", lambda: store.finalize_artifact("x", v2, "{}", None, len(data))),
+        )
+        finalize.start()
+        assert shared.wait(30)
+        accept = threading.Thread(
+            target=run,
+            args=(
+                "accept",
+                lambda: ledger.releases.accept(
+                    release.release_id, [_staged_row("x", v1, b"accepted bytes")]
+                ),
+            ),
+        )
+        accept.start()
+        probe = store._get_connection()
+        try:
+            deadline = time.monotonic() + 30
+            while accept.is_alive():
+                assert time.monotonic() < deadline, "the acceptance never came to wait"
+                waiting = probe.execute("SELECT count(*) AS n FROM pg_locks WHERE NOT granted")
+                n = waiting.fetchone()["n"]
+                probe.commit()
+                if n:
+                    break
+                accept.join(timeout=0.05)
+        finally:
+            probe.close()
+            go.set()
+            finalize.join(60)
+            accept.join(60)
+            monkeypatch.undo()
+
+        assert set(errors) == {"accept"}
+        assert isinstance(errors["accept"], ReleaseOvertaken)
+        conn = store._get_connection()
+        try:
+            row = conn.execute(
+                "SELECT blob_of FROM artifact_versions WHERE id = 'x' AND version = ?", (v2,)
+            ).fetchone()
+        finally:
+            conn.close()
+        assert row["blob_of"] == f"x@v={v3}"
+        assert store.read_blob("x", v2) == data
