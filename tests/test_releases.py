@@ -1893,3 +1893,76 @@ class TestEqualBytesInARelease:
 
         assert _state(ledger, staged) == "building"
         assert ledger.store.blob_store.blob_exists(staged.artifact_id, staged.version)
+
+    def test_an_acceptance_and_a_finalize_reading_one_holder_never_deadlock(
+        self, postgres_store, monkeypatch
+    ):
+        """The acceptance locks its output's id, then comes to read a holder; a finalize of
+        a newer version of that id reads the holder, then waits for the id. Neither waits
+        for the holder (third review, finding 2)."""
+        store = postgres_store
+        clock = Clock()
+        builds = BuildStore(store.db_path, dialect=store.dialect, clock=clock)
+        ledger = Ledger(store, builds, ReleaseStore(store, builds, clock=clock), clock)
+        data = b"same bytes everywhere"
+        _value(ledger, "h", "prov-h", data)
+        release = ledger.releases.prepare(_build(ledger), "a1", "checkpoint")
+        key = checkpoint_output_key(PARENT, release.build_id, release.sequence, "m")
+        v1 = store.create_artifact(
+            "x", key, SPEC, computation_key=PARENT, release_id=release.release_id
+        )
+        store.write_blob("x", v1, data)
+        v2 = store.create_artifact("x", "prov-x-plain", SPEC)
+        store.write_blob("x", v2, data)
+        locked, go = threading.Event(), threading.Event()
+        overtaken = ReleaseStore._overtaken
+
+        def paused(self, conn, staged):
+            result = overtaken(self, conn, staged)
+            locked.set()
+            go.wait(30)
+            return result
+
+        monkeypatch.setattr(ReleaseStore, "_overtaken", paused)
+        errors: dict[str, BaseException] = {}
+
+        def run(name: str, call: Callable[[], object]) -> None:
+            try:
+                call()
+            except BaseException as exc:  # noqa: BLE001
+                errors[name] = exc
+
+        accept = threading.Thread(
+            target=run,
+            args=(
+                "accept",
+                lambda: ledger.releases.accept(release.release_id, [_staged_row("x", v1, data)]),
+            ),
+        )
+        accept.start()
+        assert locked.wait(30)
+        finalize = threading.Thread(
+            target=run,
+            args=("finalize", lambda: store.finalize_artifact("x", v2, "{}", None, len(data))),
+        )
+        finalize.start()
+        probe = store._get_connection()
+        try:
+            deadline = time.monotonic() + 30
+            while finalize.is_alive():
+                assert time.monotonic() < deadline, "the finalize never came to wait"
+                waiting = probe.execute("SELECT count(*) AS n FROM pg_locks WHERE NOT granted")
+                n = waiting.fetchone()["n"]
+                probe.commit()
+                if n:
+                    break
+                finalize.join(timeout=0.05)
+        finally:
+            probe.close()
+        go.set()
+        accept.join(60)
+        finalize.join(60)
+
+        assert errors == {}
+        assert ledger.store.read_blob("x", v1) == data
+        assert ledger.store.read_blob("x", v2) == data

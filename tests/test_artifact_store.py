@@ -5809,15 +5809,15 @@ class TestEqualBytesAreStoredOnce(_Racing):
         refused = []
         lock = ArtifactStore._lock_sharing
 
-        def delete_meanwhile(conn, holder, key):
-            locked = lock(conn, holder, key)
+        def delete_meanwhile(self, conn, holder, key):
+            locked = lock(self, conn, holder, key)
             try:
                 competitor.delete_artifact(*holder)
             except competitor.dialect.operational_error as exc:
                 refused.append(exc)
             return locked
 
-        monkeypatch.setattr(ArtifactStore, "_lock_sharing", staticmethod(delete_meanwhile))
+        monkeypatch.setattr(ArtifactStore, "_lock_sharing", delete_meanwhile)
         staged = _staged(store, "b", "prov-b")
         if together:
             store.finalize_canonical_together([staged])
@@ -5859,31 +5859,50 @@ class TestEqualBytesAreStoredOnce(_Racing):
         assert not _own_blob(store, "a", 1)
         assert store.verify_artifacts() == []
 
-    def test_two_deletes_of_a_key_s_last_versions_queue(self, store, competitor, monkeypatch):
-        """Neither keeps the bytes for the other and leaks them, nor deletes them for
-        both while the other still reads them."""
+    def test_a_key_read_by_a_delete_s_check_goes_with_the_other_reader_deleted_meanwhile(
+        self, store, competitor, monkeypatch
+    ):
+        """The first delete's check still sees the other reader; the other's delete
+        commits and checks after it, finds none, and frees the key."""
         _stored_once(store, "a", "prov-a")
-        _stored_once(store, "b", "prov-b")
-        refused = []
-        settle = ArtifactStore._raise_high_water
+        _stored_once(store, "b", "prov-b")  # reads a@v=1's bytes
+        sharing = ArtifactStore._sharing
+        seen = []
 
-        def delete_the_other(conn, keys):
-            if not refused:
-                try:
-                    competitor.delete_artifact("b", 1)
-                except competitor.dialect.operational_error as exc:
-                    refused.append(exc)
-            return settle(conn, keys)
+        def other_deleted_after_the_look(conn, key):
+            readers = sharing(conn, key)
+            if not seen:
+                seen.append(readers)
+                assert competitor.delete_artifact("b", 1)
+            return readers
 
-        # After the delete of a@v=1 decided whether the bytes go, before it commits.
-        monkeypatch.setattr(ArtifactStore, "_raise_high_water", staticmethod(delete_the_other))
+        monkeypatch.setattr(ArtifactStore, "_sharing", staticmethod(other_deleted_after_the_look))
         assert store.delete_artifact("a", 1)
         monkeypatch.undo()
 
-        assert len(refused) == 1, "the other version reading the bytes was not locked"
-        assert store.read_blob("b", 1) == _SHARED
-        assert store.delete_artifact("b", 1)
+        assert seen == [[("b", 1)]]
         assert not _own_blob(store, "a", 1)
+
+    def test_two_deletes_committed_before_either_check_free_the_key(
+        self, store, competitor, monkeypatch
+    ):
+        _stored_once(store, "a", "prov-a")
+        _stored_once(store, "b", "prov-b")  # reads a@v=1's bytes
+        drop = ArtifactStore._drop_unread
+        freed = []
+
+        def other_deleted_first(self, keys):
+            if self is store:
+                assert competitor.delete_artifact("b", 1)
+            freed.append(drop(self, keys))
+            return freed[-1]
+
+        monkeypatch.setattr(ArtifactStore, "_drop_unread", other_deleted_first)
+        assert store.delete_artifact("a", 1)
+        monkeypatch.undo()
+
+        assert not _own_blob(store, "a", 1)
+        assert ("a", 1) in freed[0]  # the other delete's check, which ran first
 
     @pytest.mark.parametrize("together", [False, True], ids=["finalize", "together"])
     def test_a_failed_delete_of_its_own_bytes_only_orphans_them(self, store, monkeypatch, together):
@@ -6074,3 +6093,58 @@ class TestEqualBytesAreStoredOnce(_Racing):
 
         assert looked.count("a@v=1") == 1
         assert not _own_blob(store, "a", 1)
+
+    def test_a_staged_row_is_locked_before_another_comes_to_read_its_bytes(
+        self, store, competitor, monkeypatch
+    ):
+        """A delete of the first row cannot land between the call's look and its write,
+        leaving the second ready with no bytes (third review, finding 1)."""
+        first = _staged(store, "x", "prov-x")
+        second = _staged(store, "y", "prov-y")  # reads x@v=1's bytes
+        look = ArtifactStore._equal_bytes
+        refused = []
+
+        def delete_meanwhile(conn, *args):
+            if not refused:
+                try:
+                    refused.append(competitor.delete_artifact("x", 1))
+                except competitor.dialect.operational_error as exc:
+                    refused.append(exc)
+            return look(conn, *args)
+
+        monkeypatch.setattr(ArtifactStore, "_equal_bytes", staticmethod(delete_meanwhile))
+        store.finalize_canonical_together([first, second])
+        monkeypatch.undo()
+
+        assert isinstance(refused[0], Exception), "the staged row was not locked"
+        assert _reads(store, "y", 1) == ("ready", None, "x@v=1")
+        assert store.read_blob("y", 1) == _SHARED
+
+    def test_the_byte_cap_still_takes_a_manifest_whose_file_a_pointer_keeps(self, store):
+        """Only a key's readers go together or not at all: a folder's manifest goes
+        without the file its pointer keeps (third review, finding 3)."""
+        _stored_once(store, "f", "prov-f")
+        _stored_once(store, "m", "prov-m", _ipc_bytes(4), requires=[("f", 1)])
+        _stored_once(store, "p", "prov-f")  # a pointer at f@v=1, used just now
+        for artifact_id in ("f", "m"):
+            _used_ago(store, artifact_id, 10_000)
+        sweep = {"max_bytes": 1, "collect_latest": True, "min_idle_seconds": 100}
+
+        planned = store.garbage_collect(dry_run=True, **sweep)["collected"]
+        store.garbage_collect(**sweep)
+
+        assert [(c["artifact_id"], c["version"]) for c in planned] == [("m", 1)]
+        assert [a for a in ("f", "m", "p") if store.get_artifact(a, 1)] == ["f", "p"]
+
+    def test_a_sweep_counts_only_bytes_it_deleted(self, store, monkeypatch):
+        """Third review, finding 5."""
+        _stored_once(store, "x", "prov-x")
+
+        def refuse(*_args):
+            raise OSError("the disk said no")
+
+        monkeypatch.setattr(store.blob_store, "delete_blob", refuse)
+        result = store.garbage_collect(collectable=[("x", 1)], collect_latest=True)
+        monkeypatch.undo()
+
+        assert (result["deleted_count"], result["deleted_bytes"]) == (1, 0)

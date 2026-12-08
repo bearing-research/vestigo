@@ -2462,10 +2462,10 @@ class TestProvenanceRaces:
                             pass
                 return cursor
 
-        def paused(conn, staged, now):
-            return original(PausedAfterFirstPromote(conn), staged, now)
+        def paused(self, conn, staged, now):
+            return original(self, PausedAfterFirstPromote(conn), staged, now)
 
-        monkeypatch.setattr(ArtifactStore, "_promote_staged", staticmethod(paused))
+        monkeypatch.setattr(ArtifactStore, "_promote_staged", paused)
 
         def stage(st, artifact_id, prov):
             v = st.create_artifact(artifact_id, prov, _spec())
@@ -2889,3 +2889,63 @@ class TestEqualBytesOnPostgres:
         assert errors == []
         assert store.read_blob("s", staged_version) == data
         assert store.get_artifact("r", 1).state == "superseded"
+
+    @staticmethod
+    def _blob_of(store, artifact_id: str) -> str | None:
+        conn = store._get_connection()
+        try:
+            row = conn.execute(
+                "SELECT blob_of FROM artifact_versions WHERE id = ? AND version = 1", (artifact_id,)
+            ).fetchone()
+        finally:
+            conn.close()
+        return row["blob_of"]
+
+    def test_a_holder_another_writer_has_locked_is_passed_over(self, store, postgres_dsn):
+        """Sharing never puts a writer in a wait it would not be in without it: the
+        version keeps its own bytes instead (third review, finding 2)."""
+        data = b"shared-bytes"
+        _ready(store, "h", "ph", data)
+        node = PostgresDialect(postgres_dsn)
+        writer = node.connect()
+        try:
+            writer.execute(
+                "UPDATE artifact_versions SET last_used_at = last_used_at WHERE id = 'h'"
+            )
+            finalizing = threading.Thread(target=_ready, args=(store, "r", "pr", data))
+            finalizing.start()
+            _until_it_waits(store, finalizing)
+            waited = finalizing.is_alive()
+        finally:
+            writer.rollback()
+            writer.close()
+            node.close()
+        finalizing.join()
+
+        assert not waited, "the finalize waited for the holder another writer locked"
+        assert self._blob_of(store, "r") is None
+        assert store.read_blob("r", 1) == data
+
+    def test_two_versions_reading_one_holder_at_once_both_read_it(
+        self, store, postgres_dsn, tmp_path, monkeypatch
+    ):
+        """Readers share the holder's lock, so neither passes it over."""
+        data = b"shared-bytes"
+        _ready(store, "h", "ph", data)
+        other = _second_store(postgres_dsn, store.artifact_dir)
+        lock = ArtifactStore._lock_sharing
+
+        def another_meanwhile(self, conn, holder, key):
+            locked = lock(self, conn, holder, key)
+            if self is store:
+                _ready(other, "r2", "pr2", data)
+            return locked
+
+        monkeypatch.setattr(ArtifactStore, "_lock_sharing", another_meanwhile)
+        try:
+            _ready(store, "r1", "pr1", data)
+        finally:
+            monkeypatch.undo()
+            other.close()
+
+        assert self._blob_of(store, "r1") == self._blob_of(store, "r2") == "h@v=1"

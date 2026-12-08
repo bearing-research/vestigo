@@ -114,8 +114,9 @@ if hit is None:
   writes and refuses ones that differ from the record's. Stored again, not shared:
   an import's bytes, a minted id's, another tenant's, a version with no digest, bytes
   under a build attempt's key (its signed upload URL may write it until its window
-  closes, which the store cannot see), and the copy a pointer gets when its canonical
-  is deleted.
+  closes, which the store cannot see), the copy a pointer gets when its canonical is
+  deleted, and, on Postgres, a version whose holder another writer has locked at that
+  moment: sharing never makes a writer wait.
 - **Ids** may not contain `/`, `\` or `@v=`, be `..`, or end in `~` and 16 to 64
   lowercase hex digits (the blob key of another id's build attempt): `create_artifact`
   raises `ValueError`. Prefix filters (`list_versions_by_id_prefix`, `exclude_id_prefix`,
