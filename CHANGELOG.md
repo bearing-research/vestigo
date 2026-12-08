@@ -41,10 +41,10 @@ All notable changes to vestigo are recorded here. The format follows
   key once, and the byte cap evicts the versions reading one key together or not at
   all; a sweep's `deleted_bytes` counts only the blobs it deleted, not ones already
   gone. Migration 23 adds `blob_of` and the indexes `idx_versions_blob_of` and
-  `idx_versions_content`. (#143, #PR)
+  `idx_versions_content`. (#143, #147)
   Upgrading: stop every process running an earlier vestigo on a store before the first
   0.10 process opens it. An older writer still running knows nothing of `blob_of` and
-  can delete bytes a 0.10 version reads. (#PR)
+  can delete bytes a 0.10 version reads. (#147)
 - `finalize_canonical_together` holds sweeps off before its first lock, as every other
   writer that locks a version does: on Postgres it could deadlock with a sweep's batch.
   It and a release's `accept` refuse an output staged twice with `ValueError`. (#143)
