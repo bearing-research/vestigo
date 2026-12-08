@@ -26,14 +26,14 @@ All notable changes to vestigo are recorded here. The format follows
   key once, and the byte cap evicts the versions reading one key together or not at
   all; a sweep's `deleted_bytes` counts only the blobs it deleted, not ones already
   gone. Migration 23 adds `blob_of` and the indexes `idx_versions_blob_of` and
-  `idx_versions_content`. (#PRNUM)
+  `idx_versions_content`. (#143)
 - `finalize_canonical_together` holds sweeps off before its first lock, as every other
   writer that locks a version does: on Postgres it could deadlock with a sweep's batch.
-  It and a release's `accept` refuse an output staged twice with `ValueError`. (#PRNUM)
+  It and a release's `accept` refuse an output staged twice with `ValueError`. (#143)
 - `import_artifact` hashes the bytes it writes and refuses ones whose digest differs
   from the record's `content_sha256` (`ValueError`), and records the digest of a file
   it imports with none. A no-op import rewrites a lost blob only with bytes matching
-  the stored version's digest, or any bytes when it records none (`''` or NULL). (#PRNUM)
+  the stored version's digest, or any bytes when it records none (`''` or NULL). (#143)
 
 ### Fixed
 
@@ -42,7 +42,7 @@ All notable changes to vestigo are recorded here. The format follows
   duplicate's finalize deletes after its commit: a delete landing between the two left
   the version with no bytes. A delete that refuses, or loses its row to another, deletes
   the copies it made, and a sweep frees the key the version holds as it claims it, not
-  as it selected it, so a copy made between the two goes with it. (#PRNUM)
+  as it selected it, so a copy made between the two goes with it. (#143)
 
 ## 0.9.1 - 2026-12-06
 
