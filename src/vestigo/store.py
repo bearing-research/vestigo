@@ -3185,11 +3185,14 @@ class ArtifactStore:
 
     def _reclaim_blob(
         self, canonical_blob: tuple[str, int], ref: str, artifact_id: str, version: int
-    ) -> None:
-        """Give a version dedup pointed at *ref*'s bytes (under *canonical_blob*) a copy.
+    ) -> str:
+        """Give a version dedup pointed at *ref*'s bytes (under *canonical_blob*) a copy,
+        under a fresh attempt key; returns that attempt, for the row's ``blob_attempt``.
 
-        For a version whose canonical is being deleted: it must keep its bytes. Opens
-        no connection, so it can run under the caller's row locks.
+        For a version whose canonical is being deleted: it must keep its bytes. Not under
+        its plain key: the finalize that made it a pointer deletes its own blob after
+        committing, which may be that key. Opens no connection, so it can run under the
+        caller's row locks.
 
         Raises:
             ValueError: If the canonical's blob is gone, so there is nothing to copy.
@@ -3199,9 +3202,12 @@ class ArtifactStore:
             raise ValueError(f"{artifact_id}@v={version} reads {ref}, whose blob is gone")
         from vestigo.blob_store import BLOB_STREAM_CHUNK_BYTES
 
-        with reader_cm as src, self.blob_store.open_blob_writer(artifact_id, version) as dst:
+        attempt = secrets.token_hex(16)
+        writer = self.blob_store.open_blob_writer(attempt_blob_id(artifact_id, attempt), version)
+        with reader_cm as src, writer as dst:
             while chunk := src.read(BLOB_STREAM_CHUNK_BYTES):
                 dst.write(chunk)
+        return attempt
 
     def finalize_canonical_together(
         self, staged: list[StagedVersion]
@@ -5697,6 +5703,9 @@ class ArtifactStore:
                 deliberately.
         """
         ref = f"{artifact_id}@v={version}"
+        # Each pointer's copy, by the attempt it is under; any the delete leaves unused go.
+        copies: dict[tuple[str, int], str] = {}
+        used: set[tuple[str, int]] = set()
         conn = self._get_connection()
         try:
             cursor = conn.execute(
@@ -5717,12 +5726,11 @@ class ArtifactStore:
             # first, held or not: a sweep never parts a pointer from its bytes either, and
             # an alias, a name or an id's current value may be the pointer. Copied before
             # the lock, which on SQLite would stall every writer for the copy.
-            copied: set[tuple[str, int]] = set()
             for pointer in conn.execute(
                 "SELECT id, version FROM artifact_versions WHERE superseded_by = ?", (ref,)
             ).fetchall():
-                self._reclaim_blob(own_blob, ref, pointer["id"], pointer["version"])
-                copied.add((pointer["id"], pointer["version"]))
+                key = (pointer["id"], pointer["version"])
+                copies[key] = self._reclaim_blob(own_blob, ref, *key)
             # Lock order is version rows, then the audit lock, then name rows: a cache hit
             # naming this version holds its row and then waits for the audit lock, so
             # taking the audit lock first here deadlocked against it on Postgres. This row
@@ -5779,9 +5787,10 @@ class ArtifactStore:
                 "SELECT id, version FROM artifact_versions WHERE superseded_by = ?", (ref,)
             ).fetchall()
             for pointer in held_pointers:
-                if (pointer["id"], pointer["version"]) not in copied:
+                key = (pointer["id"], pointer["version"])
+                if key not in copies:
                     # Pointed here since the copy above: rare, so copied under the lock.
-                    self._reclaim_blob(own_blob, ref, pointer["id"], pointer["version"])
+                    copies[key] = self._reclaim_blob(own_blob, ref, *key)
             for row_id, row_version in sorted((p["id"], p["version"]) for p in held_pointers):
                 conn.execute(
                     "UPDATE artifact_versions SET last_used_at = last_used_at "
@@ -5791,10 +5800,11 @@ class ArtifactStore:
             # Before the first name write, so the lock is never awaited while holding a name row.
             self._serialize_audit(conn)
             for pointer in held_pointers:
+                key = (pointer["id"], pointer["version"])
                 conn.execute(
-                    "UPDATE artifact_versions SET superseded_by = NULL "
+                    "UPDATE artifact_versions SET superseded_by = NULL, blob_attempt = ? "
                     "WHERE id = ? AND version = ? AND superseded_by = ?",
-                    (pointer["id"], pointer["version"], ref),
+                    (copies[key], *key, ref),
                 )
             # Past this point the delete is committed to; the blob cleanup
             # below the finally runs only for rows that actually existed.
@@ -5861,8 +5871,14 @@ class ArtifactStore:
             )
             self._raise_high_water(conn, [(artifact_id, version)])
             conn.commit()
+            used = {(p["id"], p["version"]) for p in held_pointers}
         finally:
             conn.close()
+            for (pointer_id, pointer_version), attempt in copies.items():
+                if (pointer_id, pointer_version) not in used:
+                    self.blob_store.delete_blob(
+                        attempt_blob_id(pointer_id, attempt), pointer_version
+                    )
 
         # Blob deletion is network I/O against S3 / GCS / Azure, and it runs
         # after the metadata is durably gone, so it needs no connection.

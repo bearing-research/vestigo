@@ -955,7 +955,7 @@ class TestGarbageCollection:
         assert store.delete_artifact("a1", 1)
 
         assert store.read_blob("a2", 1) == b"bytes"
-        assert store.blob_store.blob_exists("a2", 1)
+        assert store.blob_exists("a2", 1)
 
     @pytest.mark.parametrize("hold", ["publish", "pin"])
     def test_deleting_a_canonical_whose_blob_is_gone_under_a_held_reader_refuses(self, store, hold):

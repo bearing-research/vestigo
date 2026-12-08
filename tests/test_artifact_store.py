@@ -1387,7 +1387,7 @@ class TestRefreshSupersede:
         assert store.delete_artifact("art-1", 1)
 
         assert store.read_blob(reader, 1) == _ipc_bytes(10)
-        assert store.blob_store.blob_exists(reader, 1)
+        assert store.blob_exists(reader, 1)
         assert store.verify_artifacts() == []
         if hold == "alias":
             assert store.resolve_alias("model", "champion").version == 1
@@ -1489,7 +1489,7 @@ class TestRefreshSupersede:
         assert store.delete_artifact("art-1", 1)
 
         assert store.read_blob("art-2", 1) == _ipc_bytes(10)
-        assert store.blob_store.blob_exists("art-2", 1)
+        assert store.blob_exists("art-2", 1)
         assert store.verify_artifacts() == []
 
     @pytest.mark.parametrize("hold", ["publish", "pin"])
@@ -3629,6 +3629,39 @@ class TestDeleteAgainstADuplicateFinalize(_Racing):
         assert store.read_blob("p1", 1) == _ipc_bytes(1)
         assert store.read_blob("p2", version) == _ipc_bytes(1)
         assert store.verify_artifacts() == []
+
+    def test_a_delete_before_the_duplicate_drops_its_own_blob_leaves_the_copy(
+        self, store, competitor, monkeypatch
+    ):
+        _finished(store, "c1", "dup")
+        version = store.create_artifact("p1", "dup")
+        store.write_blob("p1", version, _ipc_bytes(1))
+        delete = store.blob_store.delete_blob
+
+        def canonical_deleted_first(blob_id, blob_version):
+            if (blob_id, blob_version) == ("p1", version):
+                assert competitor.delete_artifact("c1", 1)
+            return delete(blob_id, blob_version)
+
+        # Between the duplicate's commit and its delete of the blob it no longer reads.
+        monkeypatch.setattr(store.blob_store, "delete_blob", canonical_deleted_first)
+        store.finalize_artifact("p1", version, "{}", None, 10)
+        monkeypatch.undo()
+
+        assert store.read_blob("p1", version) == _ipc_bytes(1)
+        assert store.verify_artifacts() == []
+
+    def test_a_refused_delete_leaves_no_copy_behind(self, store):
+        _finished(store, "c1", "dup")
+        _finished(store, "p1", "dup")
+        store.publish_artifact("c1", 1)
+        blobs = sorted(path.name for path in store.blob_store.blobs_dir.iterdir())
+
+        with pytest.raises(ValueError, match="is published"):
+            store.delete_artifact("c1", 1)
+
+        assert sorted(path.name for path in store.blob_store.blobs_dir.iterdir()) == blobs
+        assert _row(store, "p1", 1)["superseded_by"] == "c1@v=1"
 
 
 class TestTheGapRuleMidSweep(_Racing):

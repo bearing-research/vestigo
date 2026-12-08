@@ -5,6 +5,14 @@ All notable changes to vestigo are recorded here. The format follows
 
 ## Unreleased
 
+### Fixed
+
+- A version a duplicate build overtook, whose canonical is deleted, gets its copy of the
+  bytes under a fresh attempt key (`blob_attempt`) rather than its plain one, which the
+  duplicate's finalize deletes after its commit: a delete landing between the two left
+  the version with no bytes. A delete that refuses, or loses its row to another, deletes
+  the copies it made. (#PRNUM)
+
 ## 0.9.1 - 2026-12-06
 
 ### Added
