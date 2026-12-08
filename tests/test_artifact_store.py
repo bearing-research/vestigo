@@ -5560,15 +5560,11 @@ class TestEqualBytesAreStoredOnce(_Racing):
     def test_outputs_finalized_together_share_equal_bytes(self, store):
         staged = [_staged(store, artifact_id, f"prov-{artifact_id}") for artifact_id in "ab"]
 
-        store.finalize_canonical_together(staged)
+        store.finalize_canonical_together(staged[::-1])
 
-        assert {_reads(store, "a", 1), _reads(store, "b", 1)} == {
-            ("ready", None, None),
-            ("ready", None, "a@v=1"),
-        } or {_reads(store, "a", 1), _reads(store, "b", 1)} == {
-            ("ready", None, None),
-            ("ready", None, "b@v=1"),
-        }
+        # The later reads the earlier's, whatever the caller's order; never each other's.
+        assert _reads(store, "a", 1) == ("ready", None, None)
+        assert _reads(store, "b", 1) == ("ready", None, "a@v=1")
         assert _own_blob(store, "a", 1) != _own_blob(store, "b", 1)
         assert store.read_blob("a", 1) == store.read_blob("b", 1) == _SHARED
         assert store.stats()["total_bytes"] == len(_SHARED)
@@ -5835,7 +5831,7 @@ class TestEqualBytesAreStoredOnce(_Racing):
     def test_bytes_deleted_since_the_look_are_not_read(
         self, store, competitor, monkeypatch, together
     ):
-        if together and store.dialect.name == "sqlite":
+        if store.dialect.name == "sqlite":
             pytest.skip("it looks under SQLite's write lock, which no delete gets past")
         _stored_once(store, "a", "prov-a")
         look = ArtifactStore._equal_bytes
@@ -6146,5 +6142,14 @@ class TestEqualBytesAreStoredOnce(_Racing):
         monkeypatch.setattr(store.blob_store, "delete_blob", refuse)
         result = store.garbage_collect(collectable=[("x", 1)], collect_latest=True)
         monkeypatch.undo()
+
+        assert (result["deleted_count"], result["deleted_bytes"]) == (1, 0)
+
+    def test_a_sweep_counts_no_bytes_already_gone(self, store):
+        """Fourth review, nit 4: a delete of an absent blob frees nothing."""
+        _stored_once(store, "x", "prov-x")
+        assert store.blob_store.delete_blob("x", 1)
+
+        result = store.garbage_collect(collectable=[("x", 1)], collect_latest=True)
 
         assert (result["deleted_count"], result["deleted_bytes"]) == (1, 0)

@@ -398,7 +398,7 @@ class ReleaseStore:
                 # Version rows before the audit lock an audited operation takes, as the
                 # store orders them: a hit holding a holder's row while it waits for that
                 # lock would otherwise deadlock with this supersede of the holder.
-                unread = self._artifacts._promote_staged(conn, list(staged), now)
+                self._artifacts._promote_staged(conn, list(staged), now)
                 if release.kind == "final":
                     target = one(
                         conn.execute(
@@ -420,6 +420,9 @@ class ReleaseStore:
                             "WHERE id = ? AND version = ? AND state = 'building'",
                             (target["artifact_id"], target["version"]),
                         )
+                # Last of the version-row locks it takes, before the audit's and the
+                # build's (the store's _lock_sharing has the order).
+                unread = self._artifacts._share_equal_bytes(conn, staged)
                 self._run(
                     conn,
                     operations,

@@ -1966,3 +1966,89 @@ class TestEqualBytesInARelease:
         assert errors == {}
         assert ledger.store.read_blob("x", v1) == data
         assert ledger.store.read_blob("x", v2) == data
+
+    def test_an_acceptance_and_a_finalize_of_a_lower_version_never_deadlock(
+        self, postgres_store, monkeypatch
+    ):
+        """The finalize of x@2 locks its row before it shares x@3's bytes, so an
+        acceptance of x@1, locking x@1 up to x@3, waits for it at x@2 (fourth review,
+        finding 2); it then finds x@2 newer and is overtaken."""
+        store = postgres_store
+        clock = Clock()
+        builds = BuildStore(store.db_path, dialect=store.dialect, clock=clock)
+        ledger = Ledger(store, builds, ReleaseStore(store, builds, clock=clock), clock)
+        data = b"same bytes everywhere"
+        release = ledger.releases.prepare(_build(ledger), "a1", "checkpoint")
+        key = checkpoint_output_key(PARENT, release.build_id, release.sequence, "m")
+        v1 = store.create_artifact(
+            "x", key, SPEC, computation_key=PARENT, release_id=release.release_id
+        )
+        store.write_blob("x", v1, b"accepted bytes")
+        v2 = store.create_artifact("x", "prov-x2", SPEC)
+        store.write_blob("x", v2, data)
+        v3 = store.create_artifact("x", "prov-x3", SPEC)
+        store.write_blob("x", v3, data)
+        store.finalize_artifact("x", v3, "{}", None, len(data))
+        shared, go = threading.Event(), threading.Event()
+        lock = ArtifactStore._lock_sharing
+
+        def paused(self, conn, holder, blob_key):
+            got = lock(self, conn, holder, blob_key)
+            shared.set()
+            go.wait(30)
+            return got
+
+        monkeypatch.setattr(ArtifactStore, "_lock_sharing", paused)
+        errors: dict[str, BaseException] = {}
+
+        def run(name: str, call: Callable[[], object]) -> None:
+            try:
+                call()
+            except BaseException as exc:  # noqa: BLE001
+                errors[name] = exc
+
+        finalize = threading.Thread(
+            target=run,
+            args=("finalize", lambda: store.finalize_artifact("x", v2, "{}", None, len(data))),
+        )
+        finalize.start()
+        assert shared.wait(30)
+        accept = threading.Thread(
+            target=run,
+            args=(
+                "accept",
+                lambda: ledger.releases.accept(
+                    release.release_id, [_staged_row("x", v1, b"accepted bytes")]
+                ),
+            ),
+        )
+        accept.start()
+        probe = store._get_connection()
+        try:
+            deadline = time.monotonic() + 30
+            while accept.is_alive():
+                assert time.monotonic() < deadline, "the acceptance never came to wait"
+                waiting = probe.execute("SELECT count(*) AS n FROM pg_locks WHERE NOT granted")
+                n = waiting.fetchone()["n"]
+                probe.commit()
+                if n:
+                    break
+                accept.join(timeout=0.05)
+        finally:
+            probe.close()
+            go.set()
+            finalize.join(60)
+            accept.join(60)
+            monkeypatch.undo()
+
+        assert set(errors) == {"accept"}
+        assert isinstance(errors["accept"], ReleaseOvertaken)
+        conn = store._get_connection()
+        try:
+            row = conn.execute(
+                "SELECT blob_of FROM artifact_versions WHERE id = 'x' AND version = ?", (v2,)
+            ).fetchone()
+        finally:
+            conn.close()
+        assert row["blob_of"] == f"x@v={v3}"
+        assert store.read_blob("x", v2) == data

@@ -101,7 +101,9 @@ entry point, and the README's overview when a capability is added.
    and size) another of its tenant stores reads them under that one's blob key
    (`blob_of`), and is otherwise independent; a key's bytes go with the last
    version reading them, decided after the commit (`_drop_unread`, the one
-   path that deletes a version's bytes).
+   path that deletes a version's bytes). A writer making versions ready locks
+   them, then what it supersedes, then a holder last, without waiting; the
+   whole order is at `_lock_sharing`.
 2. **A sweep takes a canonical only once nothing points at it**, and
    recomputes reachability under the write lock per batch; retention roots
    and required edges are one closure. On Postgres a batch holds the sweep's

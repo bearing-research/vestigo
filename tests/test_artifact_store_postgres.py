@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
 import secrets
@@ -2949,3 +2950,165 @@ class TestEqualBytesOnPostgres:
             other.close()
 
         assert self._blob_of(store, "r1") == self._blob_of(store, "r2") == "h@v=1"
+
+    @staticmethod
+    def _first_paused_in(
+        store, monkeypatch, method: str, first, second, *, before: bool = False
+    ) -> dict[str, BaseException]:
+        """Run *first* until its first call of ``ArtifactStore.<method>`` returns (or,
+        *before*, starts), then *second* until it waits on a lock or ends, then let
+        *first* go; what each raised. In the old lock order each pair deadlocked here
+        (fourth review)."""
+        static = isinstance(inspect.getattr_static(ArtifactStore, method), staticmethod)
+        original = getattr(ArtifactStore, method)
+        paused, go = threading.Event(), threading.Event()
+        errors: dict[str, BaseException] = {}
+
+        def pausing(*args):
+            if not before:
+                result = original(*args)
+            if threading.current_thread() is threads["first"] and not paused.is_set():
+                paused.set()
+                go.wait(30)
+            return original(*args) if before else result
+
+        def run(name, call) -> None:
+            try:
+                call()
+            except BaseException as exc:  # noqa: BLE001
+                errors[name] = exc
+
+        monkeypatch.setattr(ArtifactStore, method, staticmethod(pausing) if static else pausing)
+        threads = {
+            name: threading.Thread(target=run, args=(name, call))
+            for name, call in (("first", first), ("second", second))
+        }
+        try:
+            threads["first"].start()
+            assert paused.wait(30)
+            threads["second"].start()
+            _until_it_waits(store, threads["second"])
+        finally:
+            go.set()
+            for thread in threads.values():
+                thread.join(60)
+            monkeypatch.undo()
+        return errors
+
+    def _building(self, store, artifact_id: str, provenance: str, data: bytes) -> int:
+        version = store.create_artifact(artifact_id, provenance, _spec())
+        store.write_blob(artifact_id, version, data)
+        return version
+
+    def _staged(self, store, artifact_id: str, provenance: str, data: bytes) -> StagedVersion:
+        version = self._building(store, artifact_id, provenance, data)
+        digest = hashlib.sha256(data).hexdigest()
+        return StagedVersion(artifact_id, version, "{}", 0, len(data), digest)
+
+    def test_two_reruns_of_one_id_share_the_row_they_supersede(self, store, monkeypatch):
+        """Each supersedes x@1, then shares it: the first's share is granted at once on
+        the row it holds, and the second waits for the first at the supersede, not
+        behind a share it holds itself (finding 1)."""
+        data = b"shared-bytes"
+        _ready(store, "x", "px", data)
+        v2, v3 = (self._building(store, "x", "px", data) for _ in range(2))
+
+        errors = self._first_paused_in(
+            store,
+            monkeypatch,
+            "_lock_sharing",
+            lambda: store.finalize_artifact("x", v2, "{}", 0, len(data)),
+            lambda: store.finalize_artifact("x", v3, "{}", 0, len(data)),
+        )
+
+        assert errors == {}
+        assert store.find_by_provenance("px").version == v3
+        conn = store._get_connection()
+        try:
+            rows = conn.execute(
+                "SELECT version, blob_of FROM artifact_versions WHERE id = 'x' ORDER BY version"
+            ).fetchall()
+        finally:
+            conn.close()
+        assert [(row["version"], row["blob_of"]) for row in rows] == [
+            (1, None),
+            (v2, "x@v=1"),
+            (v3, "x@v=1"),
+        ]
+        assert store.read_blob("x", v3) == data
+
+    def test_a_rerun_and_another_id_promoted_on_its_provenance_never_deadlock(
+        self, store, monkeypatch
+    ):
+        """Finding 1, a finalize against finalize_canonical_together."""
+        data = b"shared-bytes"
+        _ready(store, "x", "p", data)
+        v2 = self._building(store, "x", "p", data)
+        staged = self._staged(store, "y", "p", data)
+
+        errors = self._first_paused_in(
+            store,
+            monkeypatch,
+            "_lock_sharing",
+            lambda: store.finalize_artifact("x", v2, "{}", 0, len(data)),
+            lambda: store.finalize_canonical_together([staged]),
+        )
+
+        assert errors == {}
+        assert store.find_by_provenance("p").id == "y"
+        assert store.read_blob("x", v2) == data
+
+    def test_two_promotions_of_one_provenance_never_deadlock(self, store, monkeypatch):
+        """Finding 1, finalize_canonical_together against itself."""
+        data = b"shared-bytes"
+        _ready(store, "x", "p", data)
+        y, z = (self._staged(store, artifact_id, "p", data) for artifact_id in "yz")
+
+        errors = self._first_paused_in(
+            store,
+            monkeypatch,
+            "_lock_sharing",
+            lambda: store.finalize_canonical_together([y]),
+            lambda: store.finalize_canonical_together([z]),
+        )
+
+        assert errors == {}
+        assert store.find_by_provenance("p").id == "z"
+
+    def test_a_promotion_and_a_finalize_of_one_row_never_deadlock(self, store, monkeypatch):
+        """Both lock the row they make ready before the row they supersede (finding 3)."""
+        _ready(store, "x", "p", b"old bytes")
+        data = b"new bytes!"
+        staged = self._staged(store, "x", "p", data)
+
+        errors = self._first_paused_in(
+            store,
+            monkeypatch,
+            "_equal_bytes",
+            lambda: store.finalize_canonical_together([staged]),
+            lambda: store.finalize_artifact("x", staged.version, "{}", 0, len(data)),
+        )
+
+        assert errors == {}
+        assert store.find_by_provenance("p").version == staged.version
+        assert store.read_blob("x", staged.version) == data
+
+    def test_a_finalize_locks_its_row_before_the_row_it_supersedes(self, store, monkeypatch):
+        """Paused before its own row's lock it holds nothing a promotion of that row
+        needs; had it superseded x@1 first, the two would deadlock (finding 3)."""
+        _ready(store, "x", "p", b"old bytes")
+        data = b"new bytes!"
+        staged = self._staged(store, "x", "p", data)
+
+        errors = self._first_paused_in(
+            store,
+            monkeypatch,
+            "_lock_version",
+            lambda: store.finalize_artifact("x", staged.version, "{}", 0, len(data)),
+            lambda: store.finalize_canonical_together([staged]),
+            before=True,
+        )
+
+        assert errors == {}
+        assert store.find_by_provenance("p").version == staged.version
+        assert store.read_blob("x", staged.version) == data

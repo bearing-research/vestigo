@@ -3327,7 +3327,8 @@ class ArtifactStore:
                 # Before any lock, so no sweep batch deletes a blob these versions come to read.
                 self._hold_off_sweeps(conn)
                 self._dialect.begin_write(conn, staged[0].artifact_id)
-                unread = self._promote_staged(conn, staged, time.time())
+                self._promote_staged(conn, staged, time.time())
+                unread = self._share_equal_bytes(conn, staged)
                 conn.commit()
                 break
             except self._dialect.integrity_error:
@@ -3341,12 +3342,11 @@ class ArtifactStore:
 
     def _promote_staged(
         self, conn: StoreConnection, staged: list[StagedVersion], now: float
-    ) -> list[tuple[str, int]]:
+    ) -> None:
         """Make staged rows ready on the caller's transaction, each superseding its key's holder.
 
-        One whose bytes (digest and size) another version of its tenant stores reads them
-        there (``blob_of``), an earlier row of *staged* included. Returns the blob keys
-        those rows no longer read, for the caller to delete once it has committed.
+        Their bytes are their own until :meth:`_share_equal_bytes`, the caller's last
+        version-row step.
 
         Raises:
             ValueError: a row is missing, not ``building``, or staged twice; the
@@ -3358,15 +3358,13 @@ class ArtifactStore:
                 conn.rollback()
                 raise ValueError(f"Artifact {item.artifact_id}@v={item.version} is staged twice")
             by_key[(item.artifact_id, item.version)] = item
-        # Each locked before any lookup, in key order as an acceptance's _overtaken locks
-        # them: a delete of one waits for the commit, so another row of this call never
-        # comes to read bytes the delete drops meanwhile.
+        # The rows it makes ready first, in key order (_lock_sharing has the whole order).
         lock = "" if self._dialect.name == "sqlite" else " FOR UPDATE"
         rows: list[tuple[Any, StagedVersion]] = []
         for key, item in sorted(by_key.items()):
             row = conn.execute(
-                "SELECT provenance_hash, tenant, state, minted, blob_attempt "
-                f"FROM artifact_versions WHERE id = ? AND version = ?{lock}",
+                f"SELECT provenance_hash, tenant, state FROM artifact_versions "
+                f"WHERE id = ? AND version = ?{lock}",
                 key,
             ).fetchone()
             if row is None or row["state"] != "building":
@@ -3379,17 +3377,6 @@ class ArtifactStore:
         # in opposite orders would otherwise each wait on the other's unique-index
         # entry, and Postgres aborts one with a deadlock, which nothing retries.
         rows.sort(key=lambda pair: (pair[0]["provenance_hash"], pair[1].artifact_id))
-
-        def content(row: Any, item: StagedVersion) -> tuple[str, str, int]:
-            return (row["tenant"] or "", item.content_sha256, item.byte_size)
-
-        # Each holder locked without waiting: one another writer holds is passed over.
-        keys: dict[tuple[str, str, int], str] = {}
-        for row, item in rows:
-            shared = self._equal_bytes(conn, *content(row, item))
-            if shared is not None and self._lock_sharing(conn, *shared):
-                keys[content(row, item)] = shared[1]
-        unread: list[tuple[str, int]] = []
         for row, item in rows:
             conn.execute(
                 """
@@ -3400,13 +3387,12 @@ class ArtifactStore:
                 """,
                 (row["provenance_hash"], row["tenant"], item.artifact_id, item.version),
             )
-            shared = keys.get(content(row, item))
-            promoted = conn.execute(
+            conn.execute(
                 """
                 UPDATE artifact_versions
                 SET state = 'ready', schema_json = ?, row_count = ?, byte_size = ?,
-                    content_sha256 = ?, last_used_at = ?, blob_of = ?
-                WHERE id = ? AND version = ? AND state = 'building'
+                    content_sha256 = ?, last_used_at = ?
+                WHERE id = ? AND version = ?
                 """,
                 (
                     item.schema_json,
@@ -3414,23 +3400,46 @@ class ArtifactStore:
                     item.byte_size,
                     item.content_sha256,
                     now,
-                    shared,
                     item.artifact_id,
                     item.version,
                 ),
-            ).rowcount
-            if promoted != 1:
-                # Locked above, so nothing else made it ready or took it.
-                conn.rollback()
-                raise ValueError(
-                    f"Artifact {item.artifact_id}@v={item.version} not in building state"
+            )
+
+    def _share_equal_bytes(
+        self, conn: StoreConnection, staged: Sequence[StagedVersion]
+    ) -> list[tuple[str, int]]:
+        """Point each of *staged*, made ready on the caller's transaction, at another
+        version of its tenant storing its bytes (``blob_of``), one of *staged* included;
+        return the blob keys they no longer read, for the caller to delete once it has
+        committed.
+
+        The caller's last version-row step (_lock_sharing): it takes nothing but a
+        holder's lock, without waiting, and writes rows the caller already holds.
+        """
+        unread: list[tuple[str, int]] = []
+        # One of *staged* reads an earlier one's bytes, never a later's: two reading
+        # each other would leave neither's.
+        keys = sorted((item.artifact_id, item.version) for item in staged)
+        by_key = {(item.artifact_id, item.version): item for item in staged}
+        for at, key in enumerate(keys):
+            item = by_key[key]
+            row = one(
+                conn.execute(
+                    "SELECT tenant, blob_attempt FROM artifact_versions "
+                    "WHERE id = ? AND version = ?",
+                    key,
                 )
-            own = _own_blob_key(item.artifact_id, item.version, row["blob_attempt"])
-            if shared is not None:
-                unread.append(own)
-            elif item.content_sha256 and not row["minted"]:
-                # A later row of this call with the same bytes reads this one's, locked above.
-                keys[content(row, item)] = _key_ref(own)
+            )
+            shared = self._equal_bytes(
+                conn, row["tenant"], item.content_sha256, item.byte_size, keys[at:]
+            )
+            if shared is None or not self._lock_sharing(conn, *shared):
+                continue
+            conn.execute(
+                "UPDATE artifact_versions SET blob_of = ? WHERE id = ? AND version = ?",
+                (shared[1], *key),
+            )
+            unread.append(_own_blob_key(*key, row["blob_attempt"]))
         return unread
 
     @staticmethod
@@ -3555,7 +3564,9 @@ class ArtifactStore:
                 if existing is not None and existing.id != artifact_id:
                     # Locked before this version points at it: a delete of the canonical
                     # then waits for the commit and finds the pointer, or went first.
+                    # After this version's own row (_lock_sharing has the order).
                     self._hold_off_sweeps(conn)
+                    self._lock_version(conn, artifact_id, version)
                     if self._lock_ready(conn, existing.id, existing.version):
                         # Another artifact has this provenance: this one is overtaken and the
                         # name points at the existing one.
@@ -3600,10 +3611,8 @@ class ArtifactStore:
                 checked = True
 
                 self._hold_off_sweeps(conn)
-                # Bytes another version already stores are read there, not kept twice.
-                shared = self._equal_bytes(conn, artifact_tenant, digest, byte_size)
-                if shared and not self._lock_sharing(conn, *shared):
-                    shared = None  # gone, or locked, since the look: this keeps its own
+                # Its own row, then the one it supersedes, then a holder (_lock_sharing).
+                self._lock_version(conn, artifact_id, version)
                 if existing is not None:
                     # Same id, another ready version with the same provenance: a refresh rebuild.
                     # Supersede it so the rebuild becomes canonical, since the partial unique
@@ -3617,6 +3626,12 @@ class ArtifactStore:
                         """,
                         (existing.id, existing.version),
                     )
+                # Bytes another version already stores are read there, not kept twice.
+                shared = self._equal_bytes(
+                    conn, artifact_tenant, digest, byte_size, [(artifact_id, version)]
+                )
+                if shared and not self._lock_sharing(conn, *shared):
+                    shared = None  # gone, or locked, since the look: this keeps its own
 
                 try:
                     cursor = conn.execute(
@@ -3680,6 +3695,14 @@ class ArtifactStore:
             conn.close()
 
     @staticmethod
+    def _lock_version(conn: StoreConnection, artifact_id: str, version: int) -> None:
+        """Lock a version row, whatever its state, until the caller's transaction ends."""
+        conn.execute(
+            "UPDATE artifact_versions SET last_used_at = last_used_at WHERE id = ? AND version = ?",
+            (artifact_id, version),
+        )
+
+    @staticmethod
     def _lock_ready(conn: StoreConnection, artifact_id: str, version: int) -> bool:
         """Lock a ready row until the caller's transaction ends; False if it is not ready."""
         cursor = conn.execute(
@@ -3691,11 +3714,16 @@ class ArtifactStore:
 
     @staticmethod
     def _equal_bytes(
-        conn: StoreConnection, tenant: str | None, content_sha256: str | None, byte_size: int | None
+        conn: StoreConnection,
+        tenant: str | None,
+        content_sha256: str | None,
+        byte_size: int | None,
+        passed: Sequence[tuple[str, int]],
     ) -> tuple[tuple[str, int], str] | None:
         """A version of *tenant* storing these bytes (digest and size), and the blob key
-        they are under (``_key_ref``), for a version becoming ready to read in place of
-        a copy of its own; ``None`` if there is none, or no digest.
+        they are under (``_key_ref``), for a version to read in place of a copy of its
+        own; ``None`` if there is none, or no digest. Never one of *passed*: the reader
+        itself, and rows of its call still to share.
 
         Ready or superseded, never a minted id's or a duplicate's (``superseded_by``),
         which stores none; the lowest ``(id, version)``. Never bytes under an attempt's
@@ -3705,17 +3733,18 @@ class ArtifactStore:
         """
         if not content_sha256 or byte_size is None:
             return None
+        not_passed = "".join(" AND NOT (av.id = ? AND av.version = ?)" for _ in passed)
         row = conn.execute(
             f"""
             SELECT av.id, av.version, {_blob_key_sql("av")} AS blob_key
             FROM artifact_versions av
             WHERE av.content_sha256 = ? AND av.byte_size = ? AND COALESCE(av.tenant, '') = ?
               AND av.state IN ('ready', 'superseded') AND av.minted = 0
-              AND av.superseded_by IS NULL AND {_unwritable_key_sql("av")}
+              AND av.superseded_by IS NULL AND {_unwritable_key_sql("av")}{not_passed}
             ORDER BY av.id, av.version
             LIMIT 1
             """,
-            (content_sha256, byte_size, tenant or ""),
+            (content_sha256, byte_size, tenant or "", *(part for key in passed for part in key)),
         ).fetchone()
         return None if row is None else ((row["id"], row["version"]), row["blob_key"])
 
@@ -3731,6 +3760,15 @@ class ArtifactStore:
         must never put a writer in a wait it would not be in without it. Readers share
         the lock, so they never skip each other. On SQLite the write lock, which this
         takes if the caller holds none yet, serializes them all.
+
+        The lock order of every writer making versions ready (finalize_and_set_name,
+        finalize_canonical_together, an acceptance), after the sweep key held off:
+        (a) the rows it makes ready, in ``(id, version)`` order (an acceptance's
+        ``_overtaken`` takes each output's id from its version up); (b) the rows it
+        supersedes; (c) last of its version-row locks, this one, which never waits, and
+        a holder (b) or (a) took is granted at once; then only non-version locks (the
+        audit's, a name's, the build's). A delete takes its row, its pointers, then the
+        audit's; a sweep batch, its exclusive key before any row.
         """
         still = (
             "id = ? AND version = ? AND state IN ('ready', 'superseded') "
@@ -3782,7 +3820,7 @@ class ArtifactStore:
 
     def _drop_unread(self, keys: Collection[tuple[str, int]]) -> set[tuple[str, int]]:
         """Delete each of the blob *keys* no version reads (``_sharing``); return those
-        deleted.
+        this call deleted (not one already gone).
 
         The only way a version's bytes go once the version goes or comes to read
         others'. A key found unread stays so: a version comes to read a key only under
@@ -3803,15 +3841,14 @@ class ArtifactStore:
         deleted: set[tuple[str, int]] = set()
         for blob_id, version in sorted(unread):
             try:
-                self.blob_store.delete_blob(blob_id, version)
+                if self.blob_store.delete_blob(blob_id, version):
+                    deleted.add((blob_id, version))
             except Exception:
                 logger.exception(
                     "could not delete %s@v=%d, which no version reads (bytes orphaned)",
                     blob_id,
                     version,
                 )
-            else:
-                deleted.add((blob_id, version))
         return deleted
 
     def _serialize_audit(self, conn: StoreConnection) -> None:
