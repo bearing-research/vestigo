@@ -19,6 +19,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 import pytest
+from race_helpers import first_paused
 
 from vestigo.build_store import BuildState, BuildStore
 from vestigo.operations import (
@@ -1966,6 +1967,70 @@ class TestEqualBytesInARelease:
         assert errors == {}
         assert ledger.store.read_blob("x", v1) == data
         assert ledger.store.read_blob("x", v2) == data
+
+    @staticmethod
+    def _accepting_x_at_1(postgres_store) -> tuple[Ledger, Callable[[], object]]:
+        """x@1, a checkpoint's output, and its acceptance, which locks x's versions
+        from 1 up (``_overtaken``)."""
+        store = postgres_store
+        clock = Clock()
+        builds = BuildStore(store.db_path, dialect=store.dialect, clock=clock)
+        ledger = Ledger(store, builds, ReleaseStore(store, builds, clock=clock), clock)
+        release = ledger.releases.prepare(_build(ledger), "a1", "checkpoint")
+        key = checkpoint_output_key(PARENT, release.build_id, release.sequence, "m")
+        v1 = store.create_artifact(
+            "x", key, SPEC, computation_key=PARENT, release_id=release.release_id
+        )
+        store.write_blob("x", v1, b"accepted bytes")
+        row = _staged_row("x", v1, b"accepted bytes")
+        return ledger, lambda: ledger.releases.accept(release.release_id, [row])
+
+    def test_an_acceptance_and_a_refresh_of_a_higher_version_never_deadlock(
+        self, postgres_store, monkeypatch
+    ):
+        """The refresh of x@3 supersedes x@2, then makes x@3 ready, as every finalize
+        always has; locking x@3 first would meet the acceptance's x@1..x@3 in a cycle
+        (fifth review, cycle B)."""
+        store = postgres_store
+        ledger, accept = self._accepting_x_at_1(store)
+        _value(ledger, "x", "P", b"two")
+        v3 = store.create_artifact("x", "P", SPEC)
+        store.write_blob("x", v3, b"three")
+
+        errors = first_paused(
+            store,
+            monkeypatch,
+            lambda: store.finalize_artifact("x", v3, "{}", None, 5),
+            accept,
+            before=lambda sql, params: "SET state = 'superseded'" in sql,
+        )
+
+        assert set(errors) == {"second"}
+        assert isinstance(errors["second"], ReleaseOvertaken)
+        assert store.find_by_provenance("P").version == v3
+
+    def test_an_acceptance_and_a_promotion_of_a_higher_version_never_deadlock(
+        self, postgres_store, monkeypatch
+    ):
+        """The same with finalize_canonical_together: it reads its staged row unlocked
+        and locks it only at its UPDATE, after the supersede (fifth review)."""
+        store = postgres_store
+        ledger, accept = self._accepting_x_at_1(store)
+        _value(ledger, "x", "P", b"two")
+        v3 = store.create_artifact("x", "P", SPEC)
+        store.write_blob("x", v3, b"three")
+
+        errors = first_paused(
+            store,
+            monkeypatch,
+            lambda: store.finalize_canonical_together([_staged_row("x", v3, b"three")]),
+            accept,
+            before=lambda sql, params: "SET state = 'superseded'" in sql,
+        )
+
+        assert set(errors) == {"second"}
+        assert isinstance(errors["second"], ReleaseOvertaken)
+        assert store.find_by_provenance("P").version == v3
 
     def test_an_acceptance_and_a_finalize_of_a_lower_version_never_deadlock(
         self, postgres_store, monkeypatch

@@ -420,8 +420,8 @@ class ReleaseStore:
                             "WHERE id = ? AND version = ? AND state = 'building'",
                             (target["artifact_id"], target["version"]),
                         )
-                # Last of the version-row locks it takes, before the audit's and the
-                # build's (the store's _lock_sharing has the order).
+                # After its last wait on a version row or index entry, before the
+                # audit's and the build's locks (the store's _lock_sharing).
                 unread = self._artifacts._share_equal_bytes(conn, staged)
                 self._run(
                     conn,

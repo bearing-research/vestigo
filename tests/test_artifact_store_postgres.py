@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import inspect
 import json
 import logging
 import secrets
@@ -19,6 +18,7 @@ from dataclasses import replace
 import anyio.to_thread
 import psycopg
 import pytest
+from race_helpers import first_paused, until_it_waits
 
 import vestigo.build_store
 from vestigo.build_store import BuildStore
@@ -455,22 +455,6 @@ class TestFindReadyAndSetName:
         assert store.get_artifact("a1", first).state == "superseded"
 
 
-def _until_it_waits(store, thread: threading.Thread) -> None:
-    """Return once *thread* waits on a lock another session holds, or has ended."""
-    probe = store._get_connection()
-    deadline = time.monotonic() + 30
-    try:
-        while thread.is_alive():
-            assert time.monotonic() < deadline, "it never came to wait on the lock"
-            row = probe.execute("SELECT count(*) AS n FROM pg_locks WHERE NOT granted").fetchone()
-            probe.commit()
-            if row["n"]:
-                return
-            thread.join(timeout=0.05)
-    finally:
-        probe.close()
-
-
 class TestASweepBatchHoldsOffHoldWriters:
     """A sweep batch takes the sweep's key exclusively and every writer that can create a
     hold takes it shared, first, so no hold lands while a batch claims; so does a delete,
@@ -569,7 +553,7 @@ class TestASweepBatchHoldsOffHoldWriters:
             node.begin_write(batch, _SWEEP_KEY)
             writing = threading.Thread(target=write)
             writing.start()
-            _until_it_waits(store, writing)
+            until_it_waits(store, writing)
             assert writing.is_alive(), f"{writer} went ahead of the sweep batch"
             # A row lock or a write gives the waiting writer a transaction id, and a key
             # (an id's, a build's, the audit's) is an advisory lock: it locked something
@@ -619,7 +603,7 @@ class TestASweepBatchHoldsOffHoldWriters:
             node.begin_write(batch, _SWEEP_KEY)
             publishing = threading.Thread(target=publish)
             publishing.start()
-            _until_it_waits(store, publishing)
+            until_it_waits(store, publishing)
             assert publishing.is_alive()
             assert streamed == [("v", version)], "it streamed under the sweep's key"
         finally:
@@ -678,7 +662,7 @@ class TestASweepBatchHoldsOffHoldWriters:
         assert claiming.wait(30)
         naming = threading.Thread(target=name)
         naming.start()
-        _until_it_waits(store, naming)
+        until_it_waits(store, naming)
         release_sweep.set()
         sweeping.join()
         naming.join()
@@ -743,7 +727,7 @@ class TestGarbageCollection:
         approving.start()
         assert aliasing.wait(30)
         release_sweep.set()
-        _until_it_waits(store, sweeping)
+        until_it_waits(store, sweeping)
         release_approval.set()
         approving.join()
         sweeping.join()
@@ -792,7 +776,7 @@ class TestGarbageCollection:
         assert holding.wait(30)
         sweeping = threading.Thread(target=sweep)
         sweeping.start()
-        _until_it_waits(store, sweeping)
+        until_it_waits(store, sweeping)
         release.set()
         finalizing.join()
         sweeping.join()
@@ -1065,7 +1049,7 @@ class TestGarbageCollection:
         try:
             assert written.wait(10)
             cleaner.start()
-            _until_it_waits(store, cleaner)
+            until_it_waits(store, cleaner)
             assert cleaner.is_alive(), "the batch went ahead of the edge being written"
         finally:
             commit.set()
@@ -1674,7 +1658,7 @@ class TestOneOpenExecutionOnPostgres:
         assert inserted.wait(30)
         waiter = threading.Thread(target=opening, args=(waiter_id,))
         waiter.start()
-        _until_it_waits(store, waiter)
+        until_it_waits(store, waiter)
         release.set()
         holder.join(30)
         waiter.join(30)
@@ -1950,7 +1934,7 @@ class TestWriterSerialization:
         assert holding_row.wait(30)
         accepting = threading.Thread(target=accept)
         accepting.start()
-        _until_it_waits(store, accepting)
+        until_it_waits(store, accepting)
         release_hit.set()
         hitting.join()
         accepting.join()
@@ -2006,7 +1990,7 @@ class TestWriterSerialization:
         assert audited.wait(30)
         deleting = threading.Thread(target=delete)
         deleting.start()
-        _until_it_waits(store, deleting)
+        until_it_waits(store, deleting)
         release_accept.set()
         accepting.join()
         deleting.join()
@@ -2069,7 +2053,7 @@ class TestWriterSerialization:
         assert checking.wait(30)
         abandoning = threading.Thread(target=abandon)
         abandoning.start()
-        _until_it_waits(store, abandoning)
+        until_it_waits(store, abandoning)
         release_accept.set()
         accepting.join()
         abandoning.join()
@@ -2463,10 +2447,10 @@ class TestProvenanceRaces:
                             pass
                 return cursor
 
-        def paused(self, conn, staged, now):
-            return original(self, PausedAfterFirstPromote(conn), staged, now)
+        def paused(conn, staged, now):
+            original(PausedAfterFirstPromote(conn), staged, now)
 
-        monkeypatch.setattr(ArtifactStore, "_promote_staged", paused)
+        monkeypatch.setattr(ArtifactStore, "_promote_staged", staticmethod(paused))
 
         def stage(st, artifact_id, prov):
             v = st.create_artifact(artifact_id, prov, _spec())
@@ -2879,7 +2863,7 @@ class TestEqualBytesOnPostgres:
             batch.execute("UPDATE artifact_versions SET state = state WHERE id = 'r'")
             writing = threading.Thread(target=write)
             writing.start()
-            _until_it_waits(store, writing)
+            until_it_waits(store, writing)
             batch.execute("UPDATE artifact_versions SET state = state WHERE id = 'h'")
         finally:
             batch.rollback()
@@ -2915,7 +2899,7 @@ class TestEqualBytesOnPostgres:
             )
             finalizing = threading.Thread(target=_ready, args=(store, "r", "pr", data))
             finalizing.start()
-            _until_it_waits(store, finalizing)
+            until_it_waits(store, finalizing)
             waited = finalizing.is_alive()
         finally:
             writer.rollback()
@@ -2951,50 +2935,6 @@ class TestEqualBytesOnPostgres:
 
         assert self._blob_of(store, "r1") == self._blob_of(store, "r2") == "h@v=1"
 
-    @staticmethod
-    def _first_paused_in(
-        store, monkeypatch, method: str, first, second, *, before: bool = False
-    ) -> dict[str, BaseException]:
-        """Run *first* until its first call of ``ArtifactStore.<method>`` returns (or,
-        *before*, starts), then *second* until it waits on a lock or ends, then let
-        *first* go; what each raised. In the old lock order each pair deadlocked here
-        (fourth review)."""
-        static = isinstance(inspect.getattr_static(ArtifactStore, method), staticmethod)
-        original = getattr(ArtifactStore, method)
-        paused, go = threading.Event(), threading.Event()
-        errors: dict[str, BaseException] = {}
-
-        def pausing(*args):
-            if not before:
-                result = original(*args)
-            if threading.current_thread() is threads["first"] and not paused.is_set():
-                paused.set()
-                go.wait(30)
-            return original(*args) if before else result
-
-        def run(name, call) -> None:
-            try:
-                call()
-            except BaseException as exc:  # noqa: BLE001
-                errors[name] = exc
-
-        monkeypatch.setattr(ArtifactStore, method, staticmethod(pausing) if static else pausing)
-        threads = {
-            name: threading.Thread(target=run, args=(name, call))
-            for name, call in (("first", first), ("second", second))
-        }
-        try:
-            threads["first"].start()
-            assert paused.wait(30)
-            threads["second"].start()
-            _until_it_waits(store, threads["second"])
-        finally:
-            go.set()
-            for thread in threads.values():
-                thread.join(60)
-            monkeypatch.undo()
-        return errors
-
     def _building(self, store, artifact_id: str, provenance: str, data: bytes) -> int:
         version = store.create_artifact(artifact_id, provenance, _spec())
         store.write_blob(artifact_id, version, data)
@@ -3013,12 +2953,12 @@ class TestEqualBytesOnPostgres:
         _ready(store, "x", "px", data)
         v2, v3 = (self._building(store, "x", "px", data) for _ in range(2))
 
-        errors = self._first_paused_in(
+        errors = first_paused(
             store,
             monkeypatch,
-            "_lock_sharing",
             lambda: store.finalize_artifact("x", v2, "{}", 0, len(data)),
             lambda: store.finalize_artifact("x", v3, "{}", 0, len(data)),
+            after="_lock_sharing",
         )
 
         assert errors == {}
@@ -3046,12 +2986,12 @@ class TestEqualBytesOnPostgres:
         v2 = self._building(store, "x", "p", data)
         staged = self._staged(store, "y", "p", data)
 
-        errors = self._first_paused_in(
+        errors = first_paused(
             store,
             monkeypatch,
-            "_lock_sharing",
             lambda: store.finalize_artifact("x", v2, "{}", 0, len(data)),
             lambda: store.finalize_canonical_together([staged]),
+            after="_lock_sharing",
         )
 
         assert errors == {}
@@ -3064,12 +3004,12 @@ class TestEqualBytesOnPostgres:
         _ready(store, "x", "p", data)
         y, z = (self._staged(store, artifact_id, "p", data) for artifact_id in "yz")
 
-        errors = self._first_paused_in(
+        errors = first_paused(
             store,
             monkeypatch,
-            "_lock_sharing",
             lambda: store.finalize_canonical_together([y]),
             lambda: store.finalize_canonical_together([z]),
+            after="_lock_sharing",
         )
 
         assert errors == {}
@@ -3081,34 +3021,37 @@ class TestEqualBytesOnPostgres:
         data = b"new bytes!"
         staged = self._staged(store, "x", "p", data)
 
-        errors = self._first_paused_in(
+        errors = first_paused(
             store,
             monkeypatch,
-            "_equal_bytes",
             lambda: store.finalize_canonical_together([staged]),
             lambda: store.finalize_artifact("x", staged.version, "{}", 0, len(data)),
+            after="_equal_bytes",
         )
 
         assert errors == {}
         assert store.find_by_provenance("p").version == staged.version
         assert store.read_blob("x", staged.version) == data
 
-    def test_a_finalize_locks_its_row_before_the_row_it_supersedes(self, store, monkeypatch):
-        """Paused before its own row's lock it holds nothing a promotion of that row
-        needs; had it superseded x@1 first, the two would deadlock (finding 3)."""
-        _ready(store, "x", "p", b"old bytes")
-        data = b"new bytes!"
-        staged = self._staged(store, "x", "p", data)
+    def test_a_finalize_shares_only_after_waiting_on_a_promotion_s_index_entry(
+        self, store, monkeypatch
+    ):
+        """The promotion makes a@1 ready under P, then supersedes h@1 (Q); the finalize of
+        z@1 (P, h's bytes) waits on a@1's uncommitted unique-index entry. Had it shared h@1
+        before that wait, the supersede would wait on its share (fifth review, cycle A)."""
+        data = b"shared-bytes"
+        _ready(store, "h", "Q", data)
+        staged = [self._staged(store, "a", "P", b"a bytes"), self._staged(store, "c", "Q", b"c")]
+        z = self._building(store, "z", "P", data)
 
-        errors = self._first_paused_in(
+        errors = first_paused(
             store,
             monkeypatch,
-            "_lock_version",
-            lambda: store.finalize_artifact("x", staged.version, "{}", 0, len(data)),
-            lambda: store.finalize_canonical_together([staged]),
-            before=True,
+            lambda: store.finalize_canonical_together(staged),
+            lambda: store.finalize_artifact("z", z, "{}", 0, len(data)),
+            before=lambda sql, params: "SET state = 'superseded'" in sql and "Q" in params,
         )
 
         assert errors == {}
-        assert store.find_by_provenance("p").version == staged.version
-        assert store.read_blob("x", staged.version) == data
+        assert store.find_by_provenance("P").id == "a"
+        assert store.get_artifact("z", z).state == "superseded"

@@ -6090,11 +6090,12 @@ class TestEqualBytesAreStoredOnce(_Racing):
         assert looked.count("a@v=1") == 1
         assert not _own_blob(store, "a", 1)
 
-    def test_a_staged_row_is_locked_before_another_comes_to_read_its_bytes(
+    def test_an_earlier_output_is_held_before_a_later_one_comes_to_read_its_bytes(
         self, store, competitor, monkeypatch
     ):
         """A delete of the first row cannot land between the call's look and its write,
-        leaving the second ready with no bytes (third review, finding 1)."""
+        leaving the second ready with no bytes (third review, finding 1): an earlier
+        output is a holder only once this call's UPDATE made it ready, and holds it."""
         first = _staged(store, "x", "prov-x")
         second = _staged(store, "y", "prov-y")  # reads x@v=1's bytes
         look = ArtifactStore._equal_bytes

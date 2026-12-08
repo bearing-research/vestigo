@@ -13,8 +13,8 @@ All notable changes to vestigo are recorded here. The format follows
   that one's blob key, recorded in the new `blob_of` column, and its own copy is deleted
   after the commit (a delete that fails there only orphans bytes). A forced rerun that
   writes the same bytes again, or two outputs holding one object, store them once; a
-  later output of one call reads an earlier one's. Each such writer locks the versions
-  it makes ready, then those it supersedes, and a holder last.
+  later output of one call reads an earlier one's. Sharing changes no writer's lock
+  order: it runs after the writer's last wait on a version row or index entry.
   Bytes under a build attempt's key are never read by another version: its signed
   upload URL may still write them. Sharing never makes a writer wait: on Postgres a
   version passes over a holder another writer has locked and keeps its own. Nothing
