@@ -169,7 +169,9 @@ store.graph.ancestors([node])  # [the model's id]
 A node's id hashes its domain, its payload and its edges. vestigo never parses a
 payload. An edge names a stored node's id, or the index of an earlier node in the same
 batch, as `0` does above. `ancestors`, `dependents` and `topological_order` take a
-`Traversal(max_depth=, max_nodes=)` that bounds the walk.
+`Traversal(max_depth=, max_nodes=)`. `max_depth` bounds the walk. `max_nodes` caps the
+answer, not the walk: a walk that reaches more nodes raises `ValueError` after running
+to its depth.
 
 ## Builds and attempts
 
