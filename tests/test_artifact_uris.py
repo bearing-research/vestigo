@@ -103,6 +103,10 @@ class TestUriScheme:
         # Each would parse to a version whose URI is another string.
         assert parse_artifact_uri(f"vestigo://artifact/x@v={version}") is None
 
+    def test_an_id_holding_a_version_is_no_artifact(self):
+        # artifact_uri refuses the id, so no URI names it.
+        assert parse_artifact_uri("vestigo://artifact/x@v=1@v=2") is None
+
     def test_a_trailing_newline_is_no_part_of_any_uri(self):
         # ``$`` matches before a final newline.
         assert parse_artifact_uri("vestigo://artifact/x@v=1\n") is None

@@ -377,8 +377,9 @@ finds it older, since a write in the same timestamp tick could leave its stat
 unchanged.
 
 **A `Remote` is verified through its object store.** `Remote("s3://bucket/key")` names
-one object and `Remote("gs://bucket/prefix/")` (ending in `/`) every object under it;
-`az://container/...` is Azure. Nothing is downloaded: `ledger.run` lists the objects
+one object and `Remote("gs://bucket/prefix/")` (ending in `/`) every object under it,
+the whole bucket being `Remote("s3://bucket/")`: `Remote("s3://bucket")`, with no key,
+is refused. `az://container/...` is Azure. Nothing is downloaded: `ledger.run` lists the objects
 and pins each by what its store says names its bytes, and every check lists them again.
 
 | Store | Names the bytes | Same bytes uploaded again |

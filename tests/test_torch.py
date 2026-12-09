@@ -2164,6 +2164,13 @@ def test_a_checkpoint_path_is_read_by_its_own_parts(native):
     )
 
 
+@pytest.mark.parametrize("step", ["07", "\u0667"])
+def test_a_step_written_otherwise_is_no_checkpoint(step):
+    """Each would name step 7, which is written ``step-7``."""
+    with pytest.raises(FileNotFoundError):
+        _Location.of(f"vestigo-torch/e1/a1/step-{step}/model/0.pt")
+
+
 def test_the_storage_removes_and_renames_nothing(ledger: Ledger):
     trainer = Trainer(ledger)
     with ledger.start(trainer.program) as run:

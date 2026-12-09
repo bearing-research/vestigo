@@ -97,13 +97,15 @@ All notable changes to vestigo are recorded here. The format follows
 - `Remote("s3://bucket")`, a bucket with no key and no trailing slash, is refused at
   construction: pinned as one object, it was listed as the whole bucket, and `run`
   failed with an unpack error. The whole bucket is `s3://bucket/`. (#145)
-- A run whose ranks do not all sign does not open: a rank given only `verify_key`
-  while rank 0 signed passed the rank agreement, and every save then failed on every
-  rank. (#145)
+- A run where some ranks sign and others do not does not open: a rank given only
+  `verify_key` while rank 0 signed passed the rank agreement, and every save then failed
+  on every rank. (#145)
 - A graph domain, CGD1 port name or link relation with a trailing newline is refused:
   `$` matched before it, and the name hashed to another node id. (#145)
 - An artifact URI's version is ASCII digits with no leading zero, so one string names
-  one version: `@v=007` and other scripts' digits parsed as a version. (#145)
+  one version: `@v=007` and other scripts' digits parsed as a version. A pinned URI
+  whose id holds `@v=`, which `artifact_uri` refuses, parses to None. A `vestigo.torch`
+  checkpoint path's step is read likewise: `step-07` named step 7. (#145)
 
 ## 0.9.1 - 2026-12-06
 

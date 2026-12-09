@@ -132,10 +132,11 @@ PROGRAM_DOMAIN = "torch/training-program"
 # The root of every checkpoint id; a path under it names no file on any disk.
 ROOT = "vestigo-torch"
 
-_STEP_DIR = re.compile(r"step-(\d+)")
+# A step as written (``step-{step}``): ASCII, no leading zero, so one path per step.
+_STEP_DIR = re.compile(r"step-(0|[1-9][0-9]*)")
 # An execution's placeholder, and any output a step of one of its attempts staged.
 _PLACEHOLDER = re.compile(r"torch_([0-9a-f]{32})")
-_STAGED = re.compile(r"torch_([0-9a-f]{32})@attempt=([0-9a-f]{32})@step=\d+")
+_STAGED = re.compile(r"torch_([0-9a-f]{32})@attempt=([0-9a-f]{32})@step=(?:0|[1-9][0-9]*)")
 _OBSERVED = re.compile(r"torch_([0-9a-f]{32})@observed=")
 _CHUNK = 8 * 1024 * 1024
 # Each kind of signed document's identity (the checkpoint it names), its other fields,
@@ -1031,9 +1032,9 @@ class Ledger:
     half. With ``verify_key``
     alone it verifies and cannot sign: a reader (an evaluation job, another team).
     Either way every load is verified, and an unsigned checkpoint is refused. Each rank
-    signs with its own ledger's key, so every rank of a run needs it, and a run whose
-    ranks do not all sign does not open; the key travels to the async writer too. Give
-    it to the training job, never to readers.
+    signs with its own ledger's key, so every rank of a run needs it, and a run where
+    some ranks sign and others do not does not open; the key travels to the async
+    writer too. Give it to the training job, never to readers.
 
     Raises:
         ValueError: a key is not a raw Ed25519 key, or *verify_key* is not
