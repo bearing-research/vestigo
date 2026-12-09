@@ -5952,6 +5952,25 @@ class TestEqualBytesAreStoredOnce(_Racing):
         assert result["deleted_count"] == 0
         assert [a for a in ("h", "r1", "r2") if store.get_artifact(a, 1)] == ["h", "r1", "r2"]
 
+    def test_the_byte_cap_keeps_a_reader_whose_key_s_owner_was_pinned_since(
+        self, store, competitor, monkeypatch
+    ):
+        """The owner stays for its pin, so evicting its reader frees nothing."""
+        _stored_once(store, "h", "prov-h")
+        _stored_once(store, "r1", "prov-r1")
+        _idle_everything(store)
+        order = store_module._deletion_order
+
+        def then_a_pin(*args, **kwargs):
+            competitor.retain("h", 1, kind="pin", holder="review")
+            return order(*args, **kwargs)
+
+        monkeypatch.setattr(store_module, "_deletion_order", then_a_pin)
+        result = store.garbage_collect(max_bytes=len(_SHARED) // 2, collect_latest=True)
+
+        assert result["deleted_count"] == 0
+        assert [a for a in ("h", "r1") if store.get_artifact(a, 1)] == ["h", "r1"]
+
     def test_the_byte_cap_counts_a_shared_key_once(self, store):
         """Evicting a key's two readers frees its bytes once, so the sweep goes on."""
         _stored_once(store, "a", "prov-a")

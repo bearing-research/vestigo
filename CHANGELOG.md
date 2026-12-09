@@ -63,9 +63,9 @@ All notable changes to vestigo are recorded here. The format follows
   the version with no bytes. A delete that refuses, or loses its row to another, deletes
   the copies it made, and a sweep frees the key the version holds as it claims it, not
   as it selected it, so a copy made between the two goes with it. (#143)
-- `set_tag`, `delete_tag`, `set_definitions` and `retire_ready` hold sweeps off before
-  their first lock, as every writer that locks a version row does: on Postgres each
-  could deadlock with a sweep's batch. `set_definitions` updates its versions in sorted
+- `set_tag`, `delete_tag` and `set_definitions` lock a version or tag row a sweep's
+  claim locks and then take another lock, and on Postgres could deadlock with a
+  sweep's batch. They, and `retire_ready`, now hold sweeps off before their first lock. `set_definitions` updates its versions in sorted
   order. (#148)
 - A sweep's selection counts a requirement of a failed version, as its claim does: a dry
   run named the failed version, and the versions the gap rule kept with it, which the

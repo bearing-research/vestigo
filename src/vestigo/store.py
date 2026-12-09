@@ -7036,8 +7036,17 @@ class ArtifactStore:
                 ):
                     protected = guarded()
 
+            def _read_by_one_staying(blob_key: str | None) -> bool:
+                """Whether a version reading *blob_key* stays: one made since the
+                selection, one that stayed, or one held since (the key's owner too)."""
+                if blob_key is None:
+                    return False
+                everyone = readers.get(blob_key, set()) | shared.get(blob_key, set())
+                return any(r not in chosen or r in stayed or r in protected for r in everyone)
+
             in_batch = 0
             batch_began = 0.0
+            readers: dict[str, set[tuple[str, int]]] = {}
             for group in groups:
                 # Committed in batches: one transaction over a large sweep holds SQLite's write
                 # lock long enough to stall every writer behind it. A group is never split, so
@@ -7078,9 +7087,8 @@ class ArtifactStore:
                     batch_began = time.monotonic()
                     in_batch = 0
                 in_batch += len(group)
-                going = chosen.keys() - stayed
                 if any(
-                    key in by_cap and not readers.get(key_of.get(key, ""), set()) <= going
+                    key in by_cap and _read_by_one_staying(key_of.get(key))
                     for key in ((row["id"], row["version"]) for row in group)
                 ):
                     logger.info(
@@ -7112,7 +7120,7 @@ class ArtifactStore:
             conn.commit()
             # Only rows whose delete committed lose their bytes.
             collected.extend(pending)
-        except BaseException:
+        except Exception:
             conn.close()
             # The batches that committed left no row to find their bytes by again: they go
             # now or never. Best effort, so the sweep's own error is the one raised.
