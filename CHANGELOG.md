@@ -24,10 +24,10 @@ All notable changes to vestigo are recorded here. The format follows
   that one's blob key, recorded in the new `blob_of` column, and its own copy is deleted
   after the commit (a delete that fails there only orphans bytes). The match is checked,
   not trusted: before its transaction the store hashes the version's own bytes and the
-  holder's, and shares only if both hash to the digest, so a holder whose bytes are gone
-  or changed, or a version whose bytes differ from the `content_sha256` it was finalized
-  or accepted with, keeps its own copy; a version with nothing equal reads no more than
-  before. A forced rerun that writes the same bytes again, or two outputs holding one
+  holder's, holding no transaction, and shares only if both hash to the digest, so a
+  holder whose bytes are gone, changed or unreadable, or a version whose bytes differ
+  from the `content_sha256` it was finalized or accepted with, keeps its own copy; a
+  version with nothing equal reads no more than before. A forced rerun that writes the same bytes again, or two outputs holding one
   object, store them once; a later output of one call reads an earlier one's. Sharing changes no writer's lock
   order: it runs after the writer's last wait on a version row or index entry.
   Bytes under a build attempt's key are never read by another version: its signed

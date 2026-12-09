@@ -3572,12 +3572,13 @@ class ArtifactStore:
                 ).fetchone()
                 return found is not None and found["state"] != "building"
 
-            def _answer_as_a_retry() -> ArtifactVersion | None:
+            def _answer_as_a_retry(*, same_attempt: bool = False) -> ArtifactVersion | None:
                 # Another process finalized it, perhaps into a pointer: answer as a retry
                 # would, the canonical named. A row never returns to building, so the retry
-                # does not come back here.
+                # does not come back here. One under this attempt answers through the
+                # fence, which says whether the attempt still holds the build.
                 conn.rollback()
-                if fence is not None:
+                if fence is not None and not same_attempt:
                     raise BuildLeaseLost(
                         f"{artifact_id}@v={version} was finalized by another attempt"
                     )
@@ -3591,6 +3592,7 @@ class ArtifactStore:
                     tenant,
                     content_sha256=digest,
                     blob_attempt=blob_attempt,
+                    fence=fence,
                 )
 
             for attempt in range(_CANONICAL_PROMOTE_ATTEMPTS):
@@ -3624,6 +3626,9 @@ class ArtifactStore:
                     existing = None
 
                 if not checked:
+                    # Its reads only: on Postgres the transaction would sit idle through the
+                    # hashing below.
+                    conn.rollback()
                     # Resolved once, so the bytes synced are the bytes checked: a pointer
                     # another process wrote reads its canonical's.
                     blob_key = self._blob_key(artifact_id, version, blob_attempt)
@@ -3643,7 +3648,7 @@ class ArtifactStore:
                         # Another request under the same attempt may have finalized it since
                         # the first look and, sharing, dropped the bytes this one would check.
                         if _finalized_since():
-                            return _answer_as_a_retry()
+                            return _answer_as_a_retry(same_attempt=True)
                         raise _no_bytes_error(artifact_id, version)
                     assert digest is not None  # stored, so hashed above or the caller's
                     own = StagedVersion(
@@ -3735,8 +3740,10 @@ class ArtifactStore:
 
         Hashed rather than trusted: a recorded digest is the writer's word, and a key may
         have lost or changed its bytes since, so sharing on the record alone could drop
-        the only good copy. Read before the caller's transaction, holding no lock; only
-        when there is something to share, so an output with nothing equal reads nothing.
+        the only good copy. Read holding no lock and no transaction, which on Postgres
+        would sit idle through the download; only when there is something to share, so
+        an output with nothing equal reads nothing. A holder whose bytes cannot be read
+        is not shared; an error reading the output's own bytes is raised.
         """
         digests: dict[tuple[str, int], str | None] = dict(known or {})
 
@@ -3745,10 +3752,21 @@ class ArtifactStore:
                 digests[key] = self._streamed_digest(*key)
             return digests[key]
 
-        verified: dict[tuple[str, int], set[str]] = {}
+        def holder_digest(key: tuple[str, int]) -> str | None:
+            try:
+                return digest_of(key)
+            except Exception:
+                # Another version's bytes: not this write's to fail. It keeps its own.
+                logger.warning(
+                    "could not read %s@v=%d to share its bytes; keeping a copy", *key, exc_info=True
+                )
+                digests[key] = None
+                return None
+
         # In _share_equal_bytes' order: an output may read an earlier one's bytes.
         ordered = sorted(outputs, key=lambda output: (output[0].artifact_id, output[0].version))
         earlier: list[tuple[str | None, StagedVersion, tuple[str, int]]] = []
+        matched: list[tuple[StagedVersion, tuple[str, int], list[tuple[str, int]]]] = []
         conn = self._get_connection()
         try:
             for item, own in ordered:
@@ -3776,13 +3794,18 @@ class ArtifactStore:
                 )
                 if holder is not None:
                     candidates.append(_split_ref(holder[1]))
-                if not candidates or digest_of(own) != item.content_sha256:
-                    continue
-                verified[(item.artifact_id, item.version)] = {
-                    _key_ref(key) for key in candidates if digest_of(key) == item.content_sha256
-                }
+                if candidates:
+                    matched.append((item, own, candidates))
+            conn.rollback()
         finally:
             conn.close()
+        verified: dict[tuple[str, int], set[str]] = {}
+        for item, own, candidates in matched:
+            if digest_of(own) != item.content_sha256:
+                continue
+            verified[(item.artifact_id, item.version)] = {
+                _key_ref(key) for key in candidates if holder_digest(key) == item.content_sha256
+            }
         return verified
 
     @staticmethod

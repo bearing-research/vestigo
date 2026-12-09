@@ -5629,11 +5629,13 @@ class TestEqualBytesAreStoredOnce(_Racing):
         assert hashed == []
         assert _reads(store, "other", 1) == ("ready", None, None)
 
+    @pytest.mark.parametrize("fenced", [False, True])
     def test_a_retry_under_one_attempt_answers_once_the_first_shared_its_bytes(
-        self, store, monkeypatch
+        self, store, monkeypatch, fenced
     ):
         """The first request shares and drops the attempt's bytes; the second, past its
-        first look, finds them gone and answers as a retry (audit S4)."""
+        first look, finds them gone and answers as a retry (audit S4), through the fence
+        when it has one: its lease is still live."""
         _stored_once(store, "h", "prov-h")
         version = store.create_artifact("v", "prov-v")
         attempt = "ab" * 8
@@ -5653,12 +5655,38 @@ class TestEqualBytesAreStoredOnce(_Racing):
         monkeypatch.setattr(store.blob_store, "blob_exists", first_finalizes_meanwhile)
         digest = hashlib.sha256(_SHARED).hexdigest()
         retried = store.finalize_artifact(
-            "v", version, "{}", None, len(_SHARED), content_sha256=digest, blob_attempt=attempt
+            "v",
+            version,
+            "{}",
+            None,
+            len(_SHARED),
+            content_sha256=digest,
+            blob_attempt=attempt,
+            fence=(lambda conn, artifact_id, version: True) if fenced else None,
         )
 
         assert first[0].state == "ready"
         assert (retried.id, retried.version, retried.state) == ("v", 1, "ready")
         assert store.read_blob("v", 1) == _SHARED
+
+    def test_a_holder_whose_bytes_cannot_be_read_leaves_the_finalize_its_own(
+        self, store, monkeypatch
+    ):
+        """Another version's bytes failing to read (permissions, an archived object) is
+        no reason to fail this one: it keeps its own copy."""
+        _stored_once(store, "h", "prov-h")
+        streamed = store._streamed_digest
+
+        def unreadable_holder(blob_id, version):
+            if blob_id == "h":
+                raise PermissionError("access denied")
+            return streamed(blob_id, version)
+
+        monkeypatch.setattr(store, "_streamed_digest", unreadable_holder)
+        _stored_once(store, "x", "prov-x")
+
+        assert _reads(store, "x", 1) == ("ready", None, None)
+        assert store.read_blob("x", 1) == _SHARED
 
     def test_outputs_finalized_together_share_equal_bytes(self, store):
         staged = [_staged(store, artifact_id, f"prov-{artifact_id}") for artifact_id in "ab"]

@@ -354,11 +354,14 @@ class ReleaseStore:
                 raise ValueError(f"release {release_id} does not exist")
             # On a remote store each size is a request; on SQLite the key below is
             # the database's write lock.
+            # Its read only: on Postgres the transaction would sit idle through the
+            # requests and the hashing below.
+            conn.rollback()
             sizes = self._sizes(staged) if release.state in UNSETTLED else {}
             # Hashed before any lock, and only where another version stores equal bytes.
             present = [(s, (s.artifact_id, s.version)) for s in staged]
             verified = self._artifacts._verified_sharing(
-                [(s, key) for s, key in present if sizes.get(key)]
+                [(s, key) for s, key in present if sizes.get(key) is not None]
             )
             # Its promote writes pointers and its operations roots: no sweep batch then.
             self._artifacts._hold_off_sweeps(conn)
