@@ -665,18 +665,29 @@ class _Lease:
     """A thread's checked-out raw connection, with how many wrappers hold it.
 
     ``dirty`` is whether a write ran or a transaction-scoped lock was taken since the
-    last commit or rollback. Wrappers on any thread release through this record, so a
-    close from another thread still returns the connection; ``lock`` keeps that close
-    from racing the owner's on ``depth``.
+    last commit or rollback, and ``dirtied_at`` the nesting level of the wrapper that
+    did it first. Wrappers on any thread release through this record, so a close from
+    another thread still returns the connection; ``lock`` keeps that close from racing
+    the owner's on ``depth``.
     """
 
-    __slots__ = ("depth", "dirty", "lock", "raw")
+    __slots__ = ("depth", "dirtied_at", "dirty", "lock", "raw")
 
     def __init__(self, raw: Any) -> None:
         self.raw = raw
         self.depth = 1
         self.dirty = False
+        self.dirtied_at = 0
         self.lock = threading.Lock()
+
+    def mark_dirty(self, level: int) -> None:
+        if not self.dirty:
+            self.dirty = True
+            self.dirtied_at = level
+
+    def mark_clean(self) -> None:
+        self.dirty = False
+        self.dirtied_at = 0
 
 
 class _PostgresConnection:
@@ -689,10 +700,12 @@ class _PostgresConnection:
     raw connection may be another thread's by then.
     """
 
-    def __init__(self, lease: _Lease, release: Callable[[_Lease], None]) -> None:
+    def __init__(self, lease: _Lease, release: Callable[[_Lease, int], None], level: int) -> None:
         self._lease = lease
         self._inner = lease.raw
         self._release = release
+        # 1 for the thread's outermost wrapper, one more for each nested one.
+        self._level = level
         self._closed = False
 
     def _raw(self) -> Any:
@@ -705,22 +718,22 @@ class _PostgresConnection:
         # The server's command tag says what ran; only a SELECT's text is looked at.
         tag = (cursor.statusmessage or "").split(" ", 1)[0]
         if tag not in _READ_TAGS or (tag == "SELECT" and _holds_transaction_state(sql)):
-            self._lease.dirty = True
+            self._lease.mark_dirty(self._level)
         return cursor
 
     def executescript(self, sql: str) -> Any:
         raw = self._raw()
         # No parameters, so skip translate_placeholders' percent-escaping.
-        self._lease.dirty = True
+        self._lease.mark_dirty(self._level)
         return raw.execute(sql)
 
     def commit(self) -> None:
         self._raw().commit()
-        self._lease.dirty = False
+        self._lease.mark_clean()
 
     def rollback(self) -> None:
         self._raw().rollback()
-        self._lease.dirty = False
+        self._lease.mark_clean()
 
     def close(self) -> None:
         """Return the connection to the pool rather than closing it.
@@ -730,7 +743,7 @@ class _PostgresConnection:
         if self._closed:
             return
         self._closed = True
-        self._release(self._lease)
+        self._release(self._lease, self._level)
 
     def __enter__(self) -> _PostgresConnection:
         return self
@@ -835,16 +848,17 @@ class PostgresDialect:
                 if lease.depth > 0:
                     _refuse_nesting(lease)
                     lease.depth += 1
-                    return _PostgresConnection(lease, self._release)
+                    return _PostgresConnection(lease, self._release, lease.depth)
 
         lease = _Lease(self._get_pool().getconn())
         self._local.lease = lease
-        return _PostgresConnection(lease, self._release)
+        return _PostgresConnection(lease, self._release, 1)
 
-    def _release(self, lease: _Lease) -> None:
+    def _release(self, lease: _Lease, level: int) -> None:
         with lease.lock:
             lease.depth -= 1
             if lease.depth > 0:
+                self._end_nested(lease, level)
                 return
 
         raw = lease.raw
@@ -870,6 +884,28 @@ class PostgresDialect:
                 # putconn discards a connection it cannot reset.
                 logger.debug("rolling back a returned connection failed: %s", exc)
         pool.putconn(raw)
+
+    @staticmethod
+    def _end_nested(lease: _Lease, level: int) -> None:
+        """Roll back what a nested wrapper at *level* took and left uncommitted.
+
+        It began on a transaction holding no write or lock (_refuse_nesting). One that
+        ends without committing (an idempotent return, a raise after begin_write) would
+        leave its lock or write on the outer's transaction until that ends; only the
+        outer's reads go with it. A write the outer made meanwhile stays the outer's.
+        """
+        import psycopg
+        from psycopg.pq import TransactionStatus
+
+        failed = lease.raw.info.transaction_status == TransactionStatus.INERROR
+        if not failed and not (lease.dirty and lease.dirtied_at >= level):
+            return
+        try:
+            lease.raw.rollback()
+        except psycopg.Error as exc:
+            # The connection is gone; the caller's own error is the one to raise.
+            logger.warning("rolling back a nested connection's transaction failed: %s", exc)
+        lease.mark_clean()
 
     def close(self) -> None:
         """Dispose the pool. Terminal: a closed dialect will not reopen.
@@ -993,7 +1029,7 @@ def create_tables(dialect: SqlDialect, table: str, ddl: str) -> None:
     try:
         if dialect.schema_exists(conn, table):
             return
-        dialect.begin_write(conn, f"__{table}_schema__")
+        dialect.begin_write(conn, f"vestigo/schema/{table}")
         # Another process may have created it while this one waited for the lock.
         if not dialect.schema_exists(conn, table):
             dialect.execute_ddl(conn, ddl)

@@ -100,7 +100,7 @@ CREATE TABLE IF NOT EXISTS build_attempts (
     resumed_from TEXT,  -- The accepted release this attempt continues from, if any
     principal TEXT,  -- Who runs this attempt (a resume may be another's than the build's)
     opened_at REAL,  -- When the attempt was first recorded
-    fenced_at REAL,  -- When another attempt or a reclaim took the build from it
+    fenced_at REAL,  -- When another attempt or a reclaim took the build, or its lease lapsed
     PRIMARY KEY (build_id, attempt)
 );
 """
@@ -283,6 +283,13 @@ _OPEN_BUILD_SQL = f"""
 """
 
 
+def _reject_internal_build_id(build_id: str) -> None:
+    """Refuse a build id that names one of the ledger's own advisory keys: a build locks
+    on its id, so it would take the sweep's, the audit's or the schema's."""
+    if build_id.startswith("vestigo/"):
+        raise ValueError(f"a build id cannot start with 'vestigo/': {build_id!r}")
+
+
 def _insert_build(conn: StoreConnection, build: BuildState) -> None:
     """Insert *build*'s row, as given, on the caller's transaction."""
     conn.execute(
@@ -423,7 +430,7 @@ class BuildStore:
                     ("build_console_chunks", _CONSOLE_SCHEMA_SQL),
                 ):
                     if not self._dialect.schema_exists(conn, table):
-                        self._dialect.begin_write(conn, "__build_schema__")
+                        self._dialect.begin_write(conn, "vestigo/build-schema")
                         self._dialect.execute_ddl(conn, script)
                         conn.commit()
                 self._add_release_columns(conn)
@@ -432,7 +439,7 @@ class BuildStore:
             table_exists = self._dialect.schema_exists(conn, "artifact_builds")
 
             if table_exists and self._missing_legacy_columns(conn):
-                self._dialect.begin_write(conn, "__build_schema__")
+                self._dialect.begin_write(conn, "vestigo/build-schema")
                 # Looked at again under the lock: another process may have added them.
                 missing = self._missing_legacy_columns(conn)
                 if "lease_owner" in missing:
@@ -451,7 +458,7 @@ class BuildStore:
                     conn.execute("ALTER TABLE artifact_builds ADD COLUMN logs TEXT")
                 conn.commit()
 
-            self._dialect.begin_write(conn, "__build_schema__")
+            self._dialect.begin_write(conn, "vestigo/build-schema")
             if not table_exists:
                 self._dialect.execute_ddl(conn, _BUILD_SCHEMA_SQL)
             script = _ATTEMPT_SCHEMA_SQL + _CONSOLE_SCHEMA_SQL
@@ -487,7 +494,7 @@ class BuildStore:
         }
         if all(self._dialect.column_exists(conn, table, column) for table, column in columns):
             return
-        self._dialect.begin_write(conn, "__build_schema__")
+        self._dialect.begin_write(conn, "vestigo/build-schema")
         # Re-checked under the lock: another node starting at once may have added them.
         for (table, column), declaration in columns.items():
             if not self._dialect.column_exists(conn, table, column):
@@ -531,10 +538,12 @@ class BuildStore:
         itself, which nothing here picks up.
 
         Raises:
-            ValueError: If ``dispatch`` is not one of :data:`DISPATCHES`.
+            ValueError: If ``dispatch`` is not one of :data:`DISPATCHES`, or *build_id*
+                starts with ``vestigo/``, the ledger's own lock keys.
         """
         if dispatch not in DISPATCHES:
             raise ValueError(f"dispatch must be one of {DISPATCHES}, not {dispatch!r}")
+        _reject_internal_build_id(build_id)
         build = BuildState(
             build_id=build_id,
             artifact_id=artifact_id,
@@ -606,10 +615,12 @@ class BuildStore:
 
         Raises:
             RuntimeError: the new build's first attempt did not open.
+            ValueError: *build_id* starts with ``vestigo/``, the ledger's own lock keys.
             integrity_error: the dialect's, when *build_id* is taken and, without
                 *beside*, no build of the computation is open, as a retry finds once the
                 earlier call's build finished.
         """
+        _reject_internal_build_id(build_id)
         conn = self._get_connection()
         try:
             if beside:
@@ -617,7 +628,7 @@ class BuildStore:
             else:
                 # Keyed on the computation, so of two opens that both found nothing open
                 # one commits first and the other sees it.
-                self._dialect.begin_write(conn, f"open-build/{computation_key}")
+                self._dialect.begin_write(conn, f"vestigo/open-build/{computation_key}")
                 # On this transaction, not through find_open_build: Postgres lends no
                 # second connection while it holds the lock.
                 row = conn.execute(
@@ -1035,7 +1046,8 @@ class BuildStore:
         """End ``lease_owner``'s lease now, for good, from any thread or process.
 
         Unlike a renewal to zero seconds, which leaves the lease live through its
-        deadline, it clears the owner, so no later renewal can take it up again. Under
+        deadline, it clears the owner, so no later renewal can take it up again, and
+        fences the attempt, so no clock stepped back makes it live again. Under
         the build's key, so it waits for an acceptance or an attempt opening that already
         holds the lease, and either fences what follows. Returns False unless
         ``lease_owner`` holds it and the build is building, and with ``attempt`` unless
@@ -1057,9 +1069,19 @@ class BuildStore:
             if attempt is not None:
                 sql += " AND attempt = ?"
                 params.append(attempt)
-            cursor = conn.execute(sql, params)
+            lapsed = conn.execute(sql, params).rowcount > 0
+            if lapsed:
+                # For good, not only past its deadline: a clock stepped back would make
+                # the deadline live again, and the attempt with it.
+                row = one(
+                    conn.execute(
+                        "SELECT attempt FROM artifact_builds WHERE build_id = ?", (build_id,)
+                    )
+                )
+                if row["attempt"] is not None:
+                    _fence(conn, build_id, row["attempt"], lapsed_at)
             conn.commit()
-            return cursor.rowcount > 0
+            return lapsed
         finally:
             conn.close()
 
@@ -1180,8 +1202,14 @@ class BuildStore:
                 sql += " AND lease_owner = ?"
                 params.append(lease_owner)
             if attempt is not None:
-                sql += " AND attempt = ? AND (lease_expires_at IS NULL OR lease_expires_at >= ?)"
-                params += [attempt, now]
+                # Fenced too: a lapse is for good, whatever the clock reads since.
+                sql += (
+                    " AND attempt = ? AND (lease_expires_at IS NULL OR lease_expires_at >= ?)"
+                    " AND NOT EXISTS (SELECT 1 FROM build_attempts a"
+                    " WHERE a.build_id = artifact_builds.build_id AND a.attempt = ?"
+                    " AND a.fenced_at IS NOT NULL)"
+                )
+                params += [attempt, now, attempt]
             cursor = conn.execute(sql, params)
             conn.commit()
             return cursor.rowcount > 0

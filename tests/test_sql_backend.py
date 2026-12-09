@@ -382,7 +382,11 @@ class TestPostgresConnectionAdapter:
         inner = _FakeInner()
         released = []
         lease = _Lease(inner)
-        return _PostgresConnection(lease, lambda lease: released.append(1)), inner, released
+        return (
+            _PostgresConnection(lease, lambda lease, level: released.append(1), 1),
+            inner,
+            released,
+        )
 
     def test_execute_translates_placeholders(self):
         conn, inner, _ = self._wrap()
@@ -937,6 +941,67 @@ class TestPooledConnectionLifecycle:
         finally:
             outer.close()
         assert dialect._local.lease is None
+
+    @pytest.mark.parametrize("left", ["lock", "write", "failure"])
+    def test_a_nested_close_leaves_the_outer_nothing_it_took(self, dialect, postgres_dsn, left):
+        """A nested call that neither commits nor rolls back (an idempotent return, a
+        raise after begin_write) took its lock, write or failure onto the outer's
+        transaction, held until the outer ended (audit B3)."""
+        outer = dialect.connect()
+        try:
+            outer.execute("SELECT 1").fetchone()
+            inner = dialect.connect()
+            if left == "lock":
+                dialect.begin_write(inner, "a1")
+            elif left == "write":
+                inner.execute("INSERT INTO t VALUES (1)")
+            else:
+                with pytest.raises(psycopg.Error):
+                    inner.execute("SELECT * FROM no_such_table")
+            inner.close()
+
+            assert _lock_is_free(postgres_dsn, "a1") is True
+            assert outer.execute("SELECT 1").fetchone()[0] == 1
+            outer.commit()
+        finally:
+            outer.close()
+        assert _count(dialect) == 0
+
+    def test_a_nested_close_keeps_a_write_the_outer_made_meanwhile(self, dialect):
+        """Only what the nested wrapper started goes: the outer's own write, made while
+        the nested one was open, is the outer's to commit."""
+        outer = dialect.connect()
+        try:
+            outer.execute("SELECT 1").fetchone()
+            inner = dialect.connect()
+            outer.execute("INSERT INTO t VALUES (1)")
+            inner.close()
+            outer.commit()
+        finally:
+            outer.close()
+        assert _count(dialect) == 1
+
+    def test_a_nested_rollback_that_fails_does_not_hide_the_caller_s_error(
+        self, dialect, monkeypatch, caplog
+    ):
+        outer = dialect.connect()
+        try:
+            outer.execute("SELECT 1").fetchone()
+            inner = dialect.connect()
+            dialect.begin_write(inner, "a1")
+            raw = inner._lease.raw
+
+            def gone() -> None:
+                raise psycopg.OperationalError("the server closed the connection")
+
+            monkeypatch.setattr(raw, "rollback", gone)
+            with caplog.at_level(logging.WARNING, logger="vestigo.sql_backend"):
+                inner.close()
+            monkeypatch.undo()
+            assert any("nested connection" in r.getMessage() for r in caplog.records)
+        finally:
+            outer.rollback()
+            outer.close()
 
     def test_a_close_from_another_thread_returns_the_connection(self, postgres_dsn, monkeypatch):
         # Released through the record captured at connect, not the closing thread's state.
