@@ -721,6 +721,24 @@ class TestAttemptsAndFences:
         )
         with pytest.raises(ReleaseRejected):
             ledger.releases.accept(pending.release_id, staged)
+        assert not ledger.builds.complete_build(build_id, attempt="a1")
+
+    def test_a_build_id_cannot_take_a_lock_key_of_the_ledger_s_own(self, ledger: Ledger):
+        """A build locks on its id: ``vestigo/sweep`` would take the sweep's key."""
+        version = ledger.store.create_artifact("target", "prov-target", SPEC, minted=True)
+        with pytest.raises(ValueError, match="vestigo/"):
+            ledger.builds.create_build("vestigo/sweep", "target", version, executor_ref="x@v1")
+        with pytest.raises(ValueError, match="vestigo/"):
+            ledger.builds.open_build(
+                "vestigo/audit",
+                "target",
+                version,
+                "a1",
+                computation_key="k",
+                executor_ref="x@v1",
+                writable_until=ledger.clock() + 3600,
+                lease_owner="runner-1",
+            )
 
     def test_a_build_fails_by_attempt_after_its_own_lapse_and_not_after_a_takeover(
         self, ledger: Ledger

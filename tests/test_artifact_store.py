@@ -4730,7 +4730,7 @@ def test_a_publication_id_is_64_hex_digits_and_nothing_after():
     assert publication_key(token) == publication_id(token)
 
 
-@pytest.mark.parametrize("version", ["²", "٣"])
+@pytest.mark.parametrize("version", ["²", "٣", "007"])
 def test_a_lineage_version_in_other_digits_names_no_ancestor(version):
     """``isdigit`` takes both: ``int`` refused the first, raising in every sweep's
     reachability read, and read the second as a version the store never wrote."""

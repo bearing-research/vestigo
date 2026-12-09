@@ -166,6 +166,9 @@ class BuildLeaseLost(RuntimeError):
 BuildFence = Callable[[StoreConnection, str, int], bool]
 
 
+_VERSION_TEXT = re.compile(r"0|[1-9][0-9]*")
+
+
 def _ancestor_of(input_uri: str, recorded: object) -> tuple[str, int] | None:
     """The ``(id, version)`` an input edge names, or None if it is not one.
 
@@ -182,9 +185,9 @@ def _ancestor_of(input_uri: str, recorded: object) -> tuple[str, int] | None:
     ):
         return None
     artifact_id, separator, version = recorded.partition("@v=")
-    # ASCII digits only: ``isdigit`` also takes "²", which ``int`` refuses, and other
-    # scripts' digits, which no version the store writes holds.
-    if not separator or not (version.isascii() and version.isdigit()):
+    # As the store writes a version: ``isdigit`` also takes "²", which ``int`` refuses,
+    # other scripts' digits and leading zeros, each a second spelling of a version.
+    if not separator or not _VERSION_TEXT.fullmatch(version):
         return None
     return artifact_id, int(version)
 
@@ -2038,7 +2041,8 @@ class ArtifactStore:
             ArtifactIdTaken: If a version of ``artifact_id`` belongs to another tenant.
             ValueError: If ``artifact_id`` is empty, holds ``@v=``, ``/`` or ``\\``, is
                 ``..``, or ends as an attempt's blob id does (:func:`reject_unsafe_artifact_id`);
-                or ``release_id`` names no release, or one already settled.
+                or ``release_id`` names no release, one already settled, or one of
+                another tenant.
         """
         reject_unsafe_artifact_id(artifact_id)
         conn = self._get_connection()
@@ -3111,7 +3115,7 @@ class ArtifactStore:
         Raises:
             ArtifactIdTaken: If ``artifact_id`` belongs to another tenant than *tenant*,
                 as :meth:`create_artifact` refuses.
-            ValueError: If *release_id* is not an unsettled ``final`` release. A copy is
+            ValueError: If *release_id* is not an unsettled ``final`` release of *tenant*. A copy is
                 its id's current value once accepted, and a checkpoint's outputs are
                 what ``collectable_checkpoints`` hands a sweep when a newer one lands.
         """
