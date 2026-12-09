@@ -22,9 +22,13 @@ All notable changes to vestigo are recorded here. The format follows
   release's `accept`) whose `content_sha256` and `byte_size` another version of its
   tenant already stores (`ready` or `superseded`, not minted) reads those bytes under
   that one's blob key, recorded in the new `blob_of` column, and its own copy is deleted
-  after the commit (a delete that fails there only orphans bytes). A forced rerun that
-  writes the same bytes again, or two outputs holding one object, store them once; a
-  later output of one call reads an earlier one's. Sharing changes no writer's lock
+  after the commit (a delete that fails there only orphans bytes). The match is checked,
+  not trusted: before its transaction the store hashes the version's own bytes and the
+  holder's, holding no transaction, and shares only if both hash to the digest, so a
+  holder whose bytes are gone, changed or unreadable, or a version whose bytes differ
+  from the `content_sha256` it was finalized or accepted with, keeps its own copy; a
+  version with nothing equal reads no more than before. A forced rerun that writes the same bytes again, or two outputs holding one
+  object, store them once; a later output of one call reads an earlier one's. Sharing changes no writer's lock
   order: it runs after the writer's last wait on a version row or index entry.
   Bytes under a build attempt's key are never read by another version: its signed
   upload URL may still write them. Sharing never makes a writer wait: on Postgres a
@@ -37,7 +41,10 @@ All notable changes to vestigo are recorded here. The format follows
   key once, and the byte cap evicts the versions reading one key together or not at
   all; a sweep's `deleted_bytes` counts only the blobs it deleted, not ones already
   gone. Migration 23 adds `blob_of` and the indexes `idx_versions_blob_of` and
-  `idx_versions_content`. (#143)
+  `idx_versions_content`. (#143, #147)
+  Upgrading: stop every process running an earlier vestigo on a store before the first
+  0.10 process opens it. An older writer still running knows nothing of `blob_of` and
+  can delete bytes a 0.10 version reads. (#147)
 - `finalize_canonical_together` holds sweeps off before its first lock, as every other
   writer that locks a version does: on Postgres it could deadlock with a sweep's batch.
   It and a release's `accept` refuse an output staged twice with `ValueError`. (#143)

@@ -16,8 +16,9 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
+import psycopg
 import pytest
 from race_helpers import first_paused
 
@@ -1881,6 +1882,71 @@ class TestEqualBytesInARelease:
         ledger.releases.accept(release.release_id, [staged])
 
         assert self._reads(ledger, staged.artifact_id, staged.version) == ("earlier@v=1", False)
+        assert ledger.store.read_blob(staged.artifact_id, staged.version) == data
+
+    def test_an_empty_output_reads_an_empty_version_stored_before(self, ledger: Ledger):
+        """A size of 0 is bytes stored, not none."""
+        _value(ledger, "earlier", "prov-earlier", b"")
+        release = ledger.releases.prepare(_build(ledger), "a1", "checkpoint")
+        staged = self._output(ledger, release, "model", b"")
+
+        ledger.releases.accept(release.release_id, [staged])
+
+        assert self._reads(ledger, staged.artifact_id, staged.version) == ("earlier@v=1", False)
+
+    def test_an_acceptance_holds_no_transaction_open_while_it_hashes(
+        self, ledger: Ledger, monkeypatch
+    ):
+        """On Postgres a read left the transaction open, idle through every download."""
+        if ledger.store.dialect.name != "postgres":
+            pytest.skip("a Postgres session's state")
+        data = b"weights nobody changed"
+        _value(ledger, "earlier", "prov-earlier", data)
+        release = ledger.releases.prepare(_build(ledger), "a1", "checkpoint")
+        staged = self._output(ledger, release, "model", data)
+        streamed = ledger.store._streamed_digest
+        idle = []
+
+        def watched(blob_id, version):
+            with psycopg.connect(ledger.store.dialect.dsn) as other:
+                idle.append(
+                    other.execute(
+                        "SELECT count(*) FROM pg_stat_activity WHERE datname = "
+                        "current_database() AND state = 'idle in transaction'"
+                    ).fetchone()[0]
+                )
+            return streamed(blob_id, version)
+
+        monkeypatch.setattr(ledger.store, "_streamed_digest", watched)
+        ledger.releases.accept(release.release_id, [staged])
+
+        assert idle and set(idle) == {0}
+
+    def test_an_output_whose_bytes_differ_from_its_digest_keeps_them(self, ledger: Ledger):
+        """Sizes match and the digest names another version's bytes: the output is not
+        pointed at them, nor its own deleted (audit S2)."""
+        data = b"weights nobody changed"
+        _value(ledger, "earlier", "prov-earlier", data)
+        release = ledger.releases.prepare(_build(ledger), "a1", "checkpoint")
+        other = b"weights somebody changed"[: len(data)]
+        staged = self._output(ledger, release, "model", other)
+        claimed = replace(staged, content_sha256=hashlib.sha256(data).hexdigest())
+
+        ledger.releases.accept(release.release_id, [claimed])
+
+        assert self._reads(ledger, staged.artifact_id, staged.version) == (None, True)
+        assert ledger.store.read_blob(staged.artifact_id, staged.version) == other
+
+    def test_an_output_whose_holder_lost_its_bytes_keeps_its_own(self, ledger: Ledger):
+        data = b"weights nobody changed"
+        _value(ledger, "earlier", "prov-earlier", data)
+        ledger.store.blob_store.delete_blob("earlier", 1)
+        release = ledger.releases.prepare(_build(ledger), "a1", "checkpoint")
+        staged = self._output(ledger, release, "model", data)
+
+        ledger.releases.accept(release.release_id, [staged])
+
+        assert self._reads(ledger, staged.artifact_id, staged.version) == (None, True)
         assert ledger.store.read_blob(staged.artifact_id, staged.version) == data
 
     def test_an_output_staged_twice_is_refused(self, ledger: Ledger):

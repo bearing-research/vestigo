@@ -5525,6 +5525,16 @@ def _own_blob(store, artifact_id: str, version: int) -> bool:
     return store.blob_store.blob_exists(artifact_id, version)
 
 
+def _same_size_other_bytes() -> bytes:
+    """Valid Arrow IPC as long as ``_SHARED`` with other values: equal size, other digest."""
+    sink = pa.BufferOutputStream()
+    with ipc.new_stream(sink, pa.schema([("id", pa.int64())])) as writer:
+        writer.write_batch(pa.RecordBatch.from_pydict({"id": [2, 1, 0]}))
+    other = sink.getvalue().to_pybytes()
+    assert len(other) == len(_SHARED) and other != _SHARED
+    return other
+
+
 class _Crash(BaseException):
     """A process dying where it is raised: nothing after it runs."""
 
@@ -5556,6 +5566,127 @@ class TestEqualBytesAreStoredOnce(_Racing):
         # A retry answers with the version itself.
         again = store.finalize_artifact("x", second, "{}", None, len(_SHARED))
         assert (again.id, again.version) == ("x", 2)
+
+    @pytest.mark.parametrize("together", [False, True], ids=["finalize", "together"])
+    def test_a_holder_whose_bytes_are_gone_is_not_read_and_the_copy_stays(self, store, together):
+        """Sharing on the record alone dropped the only good copy (audit S1)."""
+        _stored_once(store, "h", "prov-h")
+        store.blob_store.delete_blob("h", 1)
+        staged = _staged(store, "good", "prov-good")
+
+        if together:
+            store.finalize_canonical_together([staged])
+        else:
+            store.finalize_artifact("good", 1, "{}", None, len(_SHARED))
+
+        assert _reads(store, "good", 1) == ("ready", None, None)
+        assert store.read_blob("good", 1) == _SHARED
+
+    def test_a_holder_whose_bytes_differ_from_its_digest_is_not_read(self, store):
+        """A holder's recorded digest is its writer's word (audit S2, S3)."""
+        liar = store.create_artifact("liar", "prov-liar")
+        store.write_blob("liar", liar, _same_size_other_bytes())
+        digest = hashlib.sha256(_SHARED).hexdigest()
+        store.finalize_artifact("liar", liar, "{}", None, len(_SHARED), content_sha256=digest)
+        staged = _staged(store, "honest", "prov-honest")
+
+        store.finalize_canonical_together([staged])
+
+        assert _reads(store, "honest", 1) == ("ready", None, None)
+        assert store.read_blob("honest", 1) == _SHARED
+        assert store.read_blob("liar", 1) == _same_size_other_bytes()
+
+    def test_an_output_whose_bytes_differ_from_its_digest_reads_no_other_s(self, store):
+        """A wrong digest names another version's bytes: they are not served in place of
+        the output's own, which a verify then reports as before (audit S2)."""
+        _stored_once(store, "h", "prov-h")
+        version = store.create_artifact("out", "prov-out")
+        store.write_blob("out", version, _same_size_other_bytes())
+        digest = hashlib.sha256(_SHARED).hexdigest()
+
+        store.finalize_artifact("out", version, "{}", None, len(_SHARED), content_sha256=digest)
+
+        assert _reads(store, "out", 1) == ("ready", None, None)
+        assert store.read_blob("out", 1) == _same_size_other_bytes()
+        assert [f["problem"] for f in store.verify_artifacts()] == ["digest_mismatch"]
+
+    def test_an_output_with_nothing_equal_reads_no_bytes_to_share(self, store, monkeypatch):
+        """Only a match is hashed: a finalize given its digest reads nothing more."""
+        _stored_once(store, "h", "prov-h")
+        version = store.create_artifact("other", "prov-other")
+        store.write_blob("other", version, _same_size_other_bytes())
+        digest = hashlib.sha256(_same_size_other_bytes()).hexdigest()
+        hashed = []
+        streamed = ArtifactStore._streamed_digest
+
+        def counting(self, blob_id, blob_version):
+            hashed.append((blob_id, blob_version))
+            return streamed(self, blob_id, blob_version)
+
+        monkeypatch.setattr(ArtifactStore, "_streamed_digest", counting)
+        store.finalize_artifact("other", version, "{}", None, len(_SHARED), content_sha256=digest)
+
+        assert hashed == []
+        assert _reads(store, "other", 1) == ("ready", None, None)
+
+    @pytest.mark.parametrize("fenced", [False, True])
+    def test_a_retry_under_one_attempt_answers_once_the_first_shared_its_bytes(
+        self, store, monkeypatch, fenced
+    ):
+        """The first request shares and drops the attempt's bytes; the second, past its
+        first look, finds them gone and answers as a retry (audit S4), through the fence
+        when it has one: its lease is still live."""
+        _stored_once(store, "h", "prov-h")
+        version = store.create_artifact("v", "prov-v")
+        attempt = "ab" * 8
+        store.write_blob(attempt_blob_id("v", attempt), version, _SHARED)
+        exists = store.blob_store.blob_exists
+        first = []
+
+        def first_finalizes_meanwhile(blob_id, blob_version):
+            if not first:
+                first.append(
+                    store.finalize_artifact(
+                        "v", version, "{}", None, len(_SHARED), blob_attempt=attempt
+                    )
+                )
+            return exists(blob_id, blob_version)
+
+        monkeypatch.setattr(store.blob_store, "blob_exists", first_finalizes_meanwhile)
+        digest = hashlib.sha256(_SHARED).hexdigest()
+        retried = store.finalize_artifact(
+            "v",
+            version,
+            "{}",
+            None,
+            len(_SHARED),
+            content_sha256=digest,
+            blob_attempt=attempt,
+            fence=(lambda conn, artifact_id, version: True) if fenced else None,
+        )
+
+        assert first[0].state == "ready"
+        assert (retried.id, retried.version, retried.state) == ("v", 1, "ready")
+        assert store.read_blob("v", 1) == _SHARED
+
+    def test_a_holder_whose_bytes_cannot_be_read_leaves_the_finalize_its_own(
+        self, store, monkeypatch
+    ):
+        """Another version's bytes failing to read (permissions, an archived object) is
+        no reason to fail this one: it keeps its own copy."""
+        _stored_once(store, "h", "prov-h")
+        streamed = store._streamed_digest
+
+        def unreadable_holder(blob_id, version):
+            if blob_id == "h":
+                raise PermissionError("access denied")
+            return streamed(blob_id, version)
+
+        monkeypatch.setattr(store, "_streamed_digest", unreadable_holder)
+        _stored_once(store, "x", "prov-x")
+
+        assert _reads(store, "x", 1) == ("ready", None, None)
+        assert store.read_blob("x", 1) == _SHARED
 
     def test_outputs_finalized_together_share_equal_bytes(self, store):
         staged = [_staged(store, artifact_id, f"prov-{artifact_id}") for artifact_id in "ab"]
@@ -5842,7 +5973,14 @@ class TestEqualBytesAreStoredOnce(_Racing):
                 assert competitor.delete_artifact(*found[0])
             return found
 
-        monkeypatch.setattr(ArtifactStore, "_equal_bytes", staticmethod(deleted_after_the_look))
+        share = ArtifactStore._share_equal_bytes
+
+        def share_with_a_delete_after_the_look(self, conn, staged, verified):
+            # The look in the transaction, not the one hashing candidates before it.
+            monkeypatch.setattr(ArtifactStore, "_equal_bytes", staticmethod(deleted_after_the_look))
+            return share(self, conn, staged, verified)
+
+        monkeypatch.setattr(ArtifactStore, "_share_equal_bytes", share_with_a_delete_after_the_look)
         staged = _staged(store, "b", "prov-b")
         if together:
             store.finalize_canonical_together([staged])
@@ -6109,7 +6247,14 @@ class TestEqualBytesAreStoredOnce(_Racing):
                     refused.append(exc)
             return look(conn, *args)
 
-        monkeypatch.setattr(ArtifactStore, "_equal_bytes", staticmethod(delete_meanwhile))
+        share = ArtifactStore._share_equal_bytes
+
+        def share_with_a_delete_meanwhile(self, conn, staged, verified):
+            # The look in the transaction, not the one hashing candidates before it.
+            monkeypatch.setattr(ArtifactStore, "_equal_bytes", staticmethod(delete_meanwhile))
+            return share(self, conn, staged, verified)
+
+        monkeypatch.setattr(ArtifactStore, "_share_equal_bytes", share_with_a_delete_meanwhile)
         store.finalize_canonical_together([first, second])
         monkeypatch.undo()
 

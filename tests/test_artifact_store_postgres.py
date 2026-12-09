@@ -3026,7 +3026,8 @@ class TestEqualBytesOnPostgres:
             monkeypatch,
             lambda: store.finalize_canonical_together([staged]),
             lambda: store.finalize_artifact("x", staged.version, "{}", 0, len(data)),
-            after="_equal_bytes",
+            # In the transaction, as it shares: not the look before it that hashes.
+            before=lambda sql, params: "SELECT tenant, blob_attempt" in sql,
         )
 
         assert errors == {}
