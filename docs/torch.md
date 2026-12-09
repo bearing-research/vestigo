@@ -377,8 +377,9 @@ finds it older, since a write in the same timestamp tick could leave its stat
 unchanged.
 
 **A `Remote` is verified through its object store.** `Remote("s3://bucket/key")` names
-one object and `Remote("gs://bucket/prefix/")` (ending in `/`) every object under it;
-`az://container/...` is Azure. Nothing is downloaded: `ledger.run` lists the objects
+one object and `Remote("gs://bucket/prefix/")` (ending in `/`) every object under it,
+the whole bucket being `Remote("s3://bucket/")`: `Remote("s3://bucket")`, with no key,
+is refused. `az://container/...` is Azure. Nothing is downloaded: `ledger.run` lists the objects
 and pins each by what its store says names its bytes, and every check lists them again.
 
 | Store | Names the bytes | Same bytes uploaded again |
@@ -888,9 +889,13 @@ file's id, version, size and digest. A signing ledger also verifies its own load
 its own public key, so a resume or branch refuses a checkpoint that was changed after
 it was signed.
 
-The key goes wherever the ledger's description goes:
+Each rank signs with its own ledger's key, so every rank opens its `Ledger` with the
+signing key. The ranks agree on signing at `ledger.run`: a run where some ranks can
+sign and others cannot (a rank with only the verify key) does not open, on any rank.
+The key also goes wherever the ledger's description goes:
 
-- to every rank, in the attempt rank 0 sends over the process group at `ledger.run`;
+- to every rank, in the attempt rank 0 sends over the process group at `ledger.run`
+  (each rank still signs with its own);
 - to the async writer subprocess, pickled.
 
 Treat every machine in the training job as holding the key.

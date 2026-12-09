@@ -292,6 +292,15 @@ class TestEncoders:
         with pytest.raises(ValueError, match="not lowercase ASCII"):
             cgd1_envelope(self.SCOPE, "test", 1, [], [("\u00e9", b"", self.A)], [self.A])
 
+    def test_a_domain_or_port_name_with_a_trailing_newline_is_refused(self):
+        # Accepted, "test\n" would hash to another id than "test".
+        with pytest.raises(ValueError, match="not lowercase ASCII"):
+            node_id(self.SCOPE, "test\n", 1, b"", [])
+        with pytest.raises(ValueError, match="not lowercase ASCII"):
+            cgd1_envelope(self.SCOPE, "test", 1, [("x\n", b"", self.A, True)], [], [self.A])
+        with pytest.raises(ValueError, match="not lowercase ASCII"):
+            cgd1_envelope(self.SCOPE, "test", 1, [], [("x\n", b"", self.A)], [self.A])
+
     # A stored id is an identity (ADR 002): these bytes must never change.
     PIN_SCOPE = bytes.fromhex("024a721fd5146ce80515a80ae9da71c8")
     ZERO_TO_31 = bytes(range(32))
@@ -647,6 +656,12 @@ class TestLinks:
             store.graph.link(_hex(7), "reconstructed_from", old)
         with pytest.raises(ValueError):
             store.graph.link(new, "Reconstructed From", old)
+        assert store.graph.links(new) == []
+
+    def test_a_relation_with_a_trailing_newline_is_refused(self, store):
+        _, old, new = store.graph.put_batch(THREE)
+        with pytest.raises(ValueError, match="not lowercase ASCII"):
+            store.graph.link(new, "reconstructed_from\n", old)
         assert store.graph.links(new) == []
 
     def test_links_to_a_node_without_a_relation_probe_the_target_index(self, store, captured):

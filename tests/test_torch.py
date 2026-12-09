@@ -1966,6 +1966,21 @@ def test_a_remote_input_is_pinned_to_its_store_s_names_with_its_uri(
     assert "secret" not in repr(Remote("s3://lake/", BlobSettings(s3_secret_key="secret")))
 
 
+def test_a_bucket_without_a_trailing_slash_is_refused(
+    ledger: Ledger, monkeypatch: pytest.MonkeyPatch
+):
+    objects = _bucket(monkeypatch)
+    objects["s3://lake/a.bin"] = (1, "etag:a")
+    objects["s3://lake/b.bin"] = (2, "etag:b")
+    # Pinned as one object, it would list as the whole bucket.
+    for scheme in ("s3", "gs", "az"):
+        with pytest.raises(ValueError, match="names a bucket and no object"):
+            Remote(f"{scheme}://lake")
+    with ledger.start(Trainer(ledger).program, {"train": Remote("s3://lake/")}) as run:
+        pinned = ledger.builds.get_build(run.execution_id).params["inputs"]
+    assert pinned["train"]["objects"] == 2
+
+
 @pytest.mark.parametrize(
     ("change", "message"), [("replaced", "has other bytes"), ("removed", "is gone")]
 )
@@ -2147,6 +2162,13 @@ def test_a_checkpoint_path_is_read_by_its_own_parts(native):
     assert LedgerStorage.remap_path(None, native("vestigo-torch/e1/a1/step-3")) == (
         "vestigo-torch/e1/a1/step-3"
     )
+
+
+@pytest.mark.parametrize("step", ["07", "\u0667"])
+def test_a_step_written_otherwise_is_no_checkpoint(step):
+    """Each would name step 7, which is written ``step-7``."""
+    with pytest.raises(FileNotFoundError):
+        _Location.of(f"vestigo-torch/e1/a1/step-{step}/model/0.pt")
 
 
 def test_the_storage_removes_and_renames_nothing(ledger: Ledger):
@@ -4166,13 +4188,13 @@ def _rank_main(rank: int, world: int, root: str, case: str, signing_key: bytes) 
     ``drift`` rank 1 rewrites before step 2 and in ``late`` before it finishes; in
     ``retry`` rank 1's copy cannot be read for one save of step 2, saved again. Rank 1
     has another config in ``mismatch``, one that is not JSON in ``nonjson``, async
-    saves in ``modes``, another signing key in ``otherkey``, another ledger in
-    ``otherledger``, a ledger that fails to answer in ``unreachable``, and a copy with
-    other bytes in ``badcopy``. In ``unread`` rank 0's copy cannot be read for step 2's
-    asynchronous acceptance, and in ``closefails`` rank 0's manager fails to close at
-    the finish, in ``closeinterrupted`` with an interrupt. Under a 10 second group
-    timeout, rank 1 never comes to the run in ``stall``, and in ``lost`` dies as rank 0
-    sends it the opened run.
+    saves in ``modes``, another signing key in ``otherkey``, only the verify key in
+    ``verifyonly``, another ledger in ``otherledger``, a ledger that fails to answer in
+    ``unreachable``, and a copy with other bytes in ``badcopy``. In ``unread`` rank 0's
+    copy cannot be read for step 2's asynchronous acceptance, and in ``closefails``
+    rank 0's manager fails to close at the finish, in ``closeinterrupted`` with an
+    interrupt. Under a 10 second group timeout, rank 1 never comes to the run in
+    ``stall``, and in ``lost`` dies as rank 0 sends it the opened run.
 
     Asynchronous, the group gets its rank directly and the environment names none, so
     the writer's subprocess has only what each rank configured.
@@ -4199,8 +4221,12 @@ def _rank_main(rank: int, world: int, root: str, case: str, signing_key: bytes) 
         vestigo.torch._Ranks.post = lambda *args, **kwargs: None  # type: ignore[method-assign]
     if rank == 1 and case == "otherkey":
         signing_key = Ed25519PrivateKey.generate().private_bytes_raw()
+    keys = {"signing_key": signing_key}
+    if rank == 1 and case == "verifyonly":
+        private = Ed25519PrivateKey.from_private_bytes(signing_key)
+        keys = {"verify_key": private.public_key().public_bytes_raw()}
     elsewhere = rank == 1 and case == "otherledger"
-    ledger = Ledger(Path(root) / ("elsewhere" if elsewhere else "ledger"), signing_key=signing_key)
+    ledger = Ledger(Path(root) / ("elsewhere" if elsewhere else "ledger"), **keys)
     if rank == 1 and case == "unreachable":
         ledger.builds.get_build = lambda build_id: _raise(RuntimeError("the ledger is down"))
     if rank == 1 and case == "lost":
@@ -4588,6 +4614,7 @@ def test_every_rank_s_copy_of_the_inputs_must_hold_for_a_release(tmp_path: Path,
         ("nonjson", "TypeError", "JSON"),
         ("modes", "ValueError", "rank 1's saves differ"),
         ("otherkey", "ValueError", "rank 1's verify_key differ"),
+        ("verifyonly", "ValueError", "rank 1's signs differ"),
         ("badcopy", "InputChanged", "has other bytes on rank 1"),
         ("otherledger", "ValueError", "rank 1's ledger does not hold execution"),
         ("unreachable", "RuntimeError", "the ledger is down"),
