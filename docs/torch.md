@@ -552,8 +552,9 @@ on.
 
 ## Keep the latest checkpoints
 
-Every save stores a full copy of what you pass it, and nothing is deleted until you
-collect:
+A save's bytes are stored once per tenant. A checkpoint file equal to an earlier one
+reads the earlier one's bytes (the store checks the bytes are equal before sharing),
+and each keeps its own lineage and retention. Nothing is deleted until you collect:
 
 ```python
 ledger.collect(keep=2)
@@ -576,8 +577,8 @@ of a step at or before the newest the attempt accepted (saved through `run.manag
 itself, which only refuses it at acceptance). The save the attempt is writing now
 stays, so you can collect while runs train. Failed rows go too (an observation that
 failed to store, a derivation that failed), except the placeholder a build row still
-names, which stays with it. `examples/torch/train.py --keep 1` collects after every
-epoch.
+names, which stays with it. A deleted file's bytes stay while a kept version reads
+them. `examples/torch/train.py --keep 1` collects after every epoch.
 
 `collect` returns the store's counts (`deleted_count`, `deleted_bytes`) plus `orphaned`,
 the staged files it failed; the counts take those files in too, by their bytes in the
@@ -820,6 +821,9 @@ that manifest.
 | the bucket and the database (a PUT and an UPDATE) | **loaded**: the forger rewrites the recorded digest too | refused: the signed manifest names the old digest, and rewriting it breaks the signature |
 | the database only, pointing a head or a resume at an older checkpoint | loaded | **loaded**: the older checkpoint is genuinely signed |
 | whoever holds the signing key | loaded | **loaded** |
+
+A file equal to an earlier one reads the earlier one's object, so a PUT to that object
+reaches every checkpoint reading it, and each one's load refuses it.
 
 So signing protects you against a compromised or careless store. It does not protect
 you against the training job itself or a stolen key, and it says nothing about which
