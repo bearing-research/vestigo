@@ -2923,6 +2923,36 @@ class TestGcDeletesMetadataBeforeBlobs:
         assert result["deleted_count"] == 1
         assert store.get_artifact("model", 1) is None
 
+    def test_a_sweep_raising_in_a_later_batch_deletes_what_it_committed(
+        self, backend_store, monkeypatch
+    ):
+        """The committed batches' rows are gone, so no later sweep finds their bytes: they
+        go before the error is raised, or never (audit G4)."""
+        store = backend_store
+        monkeypatch.setattr("vestigo.store._GC_DELETE_BATCH", 1)
+        for artifact_id in ("a", "b"):
+            version = store.create_artifact(artifact_id, f"prov-{artifact_id}", minted=True)
+            store.write_blob(artifact_id, version, _ipc_bytes(1))
+            store.finalize_artifact(artifact_id, version, "{}", 1, 10)
+        conn = store._get_connection()
+        conn.execute("UPDATE artifact_versions SET created_at = 0, last_used_at = 0")
+        conn.commit()
+        conn.close()
+        take = ArtifactStore._take
+
+        def fails_on_b(self, conn, group, *rest):
+            if group[0]["id"] == "b":
+                raise RuntimeError("the second batch's backend went away")
+            return take(self, conn, group, *rest)
+
+        monkeypatch.setattr(ArtifactStore, "_take", fails_on_b)
+        with pytest.raises(RuntimeError, match="second batch"):
+            store.garbage_collect(max_idle_days=1)
+
+        assert store.get_artifact("a", 1) is None
+        assert not store.blob_store.blob_exists("a", 1)
+        assert store.blob_store.blob_exists("b", 1)
+
 
 class TestTenantlessArtifactsAreVisibleToScopedQueries:
     """Tenantless rows are stored as ``''``, so tenant filters must match ``''``, not only NULL.
@@ -5900,6 +5930,47 @@ class TestEqualBytesAreStoredOnce(_Racing):
         assert result["deleted_bytes"] == len(_SHARED)
         assert not _own_blob(store, "a", 1)
 
+    def test_the_byte_cap_keeps_a_key_a_version_made_since_reads(
+        self, store, competitor, monkeypatch
+    ):
+        """A version made ready after the selection reads the key the cap takes: taking
+        its other readers frees nothing (audit S5)."""
+        _stored_once(store, "h", "prov-h")
+        _stored_once(store, "r1", "prov-r1")
+        _idle_everything(store)
+        shared_keys = ArtifactStore._shared_keys
+
+        def then_a_new_reader(conn):
+            seen = shared_keys(conn)
+            if store.get_artifact("r2", 1) is None:
+                _stored_once(competitor, "r2", "prov-r2")
+            return seen
+
+        monkeypatch.setattr(ArtifactStore, "_shared_keys", staticmethod(then_a_new_reader))
+        result = store.garbage_collect(max_bytes=len(_SHARED) // 2, collect_latest=True)
+
+        assert result["deleted_count"] == 0
+        assert [a for a in ("h", "r1", "r2") if store.get_artifact(a, 1)] == ["h", "r1", "r2"]
+
+    def test_the_byte_cap_keeps_a_reader_whose_key_s_owner_was_pinned_since(
+        self, store, competitor, monkeypatch
+    ):
+        """The owner stays for its pin, so evicting its reader frees nothing."""
+        _stored_once(store, "h", "prov-h")
+        _stored_once(store, "r1", "prov-r1")
+        _idle_everything(store)
+        order = store_module._deletion_order
+
+        def then_a_pin(*args, **kwargs):
+            competitor.retain("h", 1, kind="pin", holder="review")
+            return order(*args, **kwargs)
+
+        monkeypatch.setattr(store_module, "_deletion_order", then_a_pin)
+        result = store.garbage_collect(max_bytes=len(_SHARED) // 2, collect_latest=True)
+
+        assert result["deleted_count"] == 0
+        assert [a for a in ("h", "r1") if store.get_artifact(a, 1)] == ["h", "r1"]
+
     def test_the_byte_cap_counts_a_shared_key_once(self, store):
         """Evicting a key's two readers frees its bytes once, so the sweep goes on."""
         _stored_once(store, "a", "prov-a")
@@ -6299,6 +6370,48 @@ class TestEqualBytesAreStoredOnce(_Racing):
         result = store.garbage_collect(collectable=[("x", 1)], collect_latest=True)
 
         assert (result["deleted_count"], result["deleted_bytes"]) == (1, 0)
+
+
+class TestTheCapGoesOnPastWhatItsRulesKeep:
+    """The cap counts what it takes before the gap, pointer and folder rules keep some
+    of it back, and then went on to nothing: a store stayed over its cap pass after
+    pass (audit G3). A failed version a staying one requires was counted gone by the
+    selection and kept by the claim, so a dry run named what the sweep never took
+    (audit G2)."""
+
+    @pytest.fixture
+    def store(self, backend_store):
+        return backend_store
+
+    @staticmethod
+    def _put(store, artifact_id: str, size: int, **kwargs) -> int:
+        version = store.create_artifact(
+            artifact_id, f"prov-{artifact_id}-{size}", minted=True, **kwargs
+        )
+        store.write_blob(artifact_id, version, b"x" * size)
+        store.finalize_artifact(artifact_id, version, "{}", None, size)
+        return version
+
+    def test_a_top_the_gap_rule_keeps_is_passed_over(self, store):
+        self._put(store, "m", 10)
+        self._put(store, "m", 1000)  # m's top: kept while m@1, used later, stays
+        self._put(store, "o", 500)
+        self._put(store, "o", 501)
+        _used_ago(store, "m", 60, version=1)
+        _used_ago(store, "m", 30 * 86400, version=2)
+        _used_ago(store, "o", 86400)
+
+        result = store.garbage_collect(max_bytes=1000)
+
+        assert result["store_bytes"] - result["deleted_bytes"] <= 1000
+
+    def test_a_failed_version_a_staying_one_requires_is_planned_as_it_is_swept(self, store):
+        store.fail_artifact("x", store.create_artifact("x", "prov-x-failed", minted=True))
+        self._put(store, "x", 1000)
+        self._put(store, "m", 10, requires=[("x", 1)])  # used just now: it stays
+        _used_ago(store, "x", 10 * 86400)
+
+        assert _swept(store, [("x", 1), ("x", 2), ("m", 1)], max_idle_days=1) == set()
 
 
 class TestWhyAStoreStaysOverItsCap:

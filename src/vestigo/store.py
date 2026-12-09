@@ -2210,6 +2210,9 @@ class ArtifactStore:
         scope = identity_scope(tenant).hex()
         conn = self._get_connection()
         try:
+            # It locks version rows a sweep's claim locks: the sweep's key first, and the
+            # rows in one order, never the caller's.
+            self._hold_off_sweeps(conn)
             for node in set(definitions.values()):
                 stored = conn.execute(
                     "SELECT 1 FROM nodes WHERE scope = ? AND node_id = ?",
@@ -2218,7 +2221,7 @@ class ArtifactStore:
                 if stored is None:
                     raise ValueError(f"node {node} is not in the store for this tenant")
             recorded = 0
-            for (artifact_id, version), node in definitions.items():
+            for (artifact_id, version), node in sorted(definitions.items()):
                 recorded += conn.execute(
                     "UPDATE artifact_versions SET definition_id = ? "
                     "WHERE id = ? AND version = ? AND tenant = ? AND definition_id IS NULL",
@@ -5312,6 +5315,8 @@ class ArtifactStore:
         """
         conn = self._get_connection()
         try:
+            # It locks a version row a sweep's claim locks: the sweep's key first.
+            self._hold_off_sweeps(conn)
             self._lock_readable_target(conn, artifact_id, version, tenant)
 
             effective_tenant = tenant if tenant is not None else ""
@@ -5411,6 +5416,9 @@ class ArtifactStore:
         """Delete one tag (audited). Returns True if it existed."""
         conn = self._get_connection()
         try:
+            # It deletes a tag row a sweep's claim deletes, under the audit's lock, which
+            # a tag writer holding a version row waits for: the sweep's key first.
+            self._hold_off_sweeps(conn)
             effective_tenant = tenant if tenant is not None else ""
             self._serialize_audit(conn)
             cursor = conn.execute(
@@ -6410,10 +6418,12 @@ class ArtifactStore:
     def _required_versions(
         conn: StoreConnection,
     ) -> dict[tuple[str, int], set[tuple[str, int]]]:
-        """Each version that requires something, with the stored versions it requires.
+        """Each version that requires something, with the versions it requires.
 
         Only versions of the requirer's own tenant count: a reader takes another tenant's
-        as missing. A requirement that is gone, or never arrived, is left out.
+        as missing. A requirement that is gone is left out; one in any state counts, as
+        the claim's ``_needed_outside`` counts it, or a failed one the selection takes
+        the claim keeps, pass after pass.
         """
         required: dict[tuple[str, int], set[tuple[str, int]]] = {}
         for row in conn.execute(
@@ -6422,8 +6432,7 @@ class ArtifactStore:
             FROM retention_edges e
             JOIN artifact_versions t
               ON t.id = e.to_artifact_id AND t.version = e.to_version
-            WHERE t.state IN ('ready', 'superseded')
-              AND COALESCE(t.tenant, '') = e.tenant
+            WHERE COALESCE(t.tenant, '') = e.tenant
             """
         ).fetchall():
             required.setdefault((row["from_artifact_id"], row["from_version"]), set()).add(
@@ -6468,6 +6477,8 @@ class ArtifactStore:
         """
         conn = self._get_connection()
         try:
+            # It locks a version row a sweep's claim locks: the sweep's key first.
+            self._hold_off_sweeps(conn)
             row = conn.execute(
                 "SELECT tenant FROM artifact_versions WHERE id = ? AND version = ?",
                 (artifact_id, version),
@@ -6661,12 +6672,15 @@ class ArtifactStore:
         versions neither counts: an ``exempt`` id's, an id's failed top version (spared
         as its current value, held by nothing), an id's top above a version a hold
         keeps, what those keep, a version used since the selection (a real pass), and
-        versions no policy chose (with no cap, or one that met its target before its
-        rules kept back part of what it took). So a pass leaving the store over
+        versions no policy chose (with no cap), and versions the cap took that its gap,
+        pointer, folder or shared-key rules kept back, which it passes over to take the
+        next. So a pass leaving the store over
         ``max_bytes`` with ``current_bytes`` at or under it has ``recent_bytes > 0``
         unless versions of those kinds stay.
         """
         now = time.time()
+        # The keys of versions whose delete committed, batch by batch.
+        collected: list[tuple[str, int]] = []
         conn = self._get_connection()
         try:
             used = "COALESCE(av.last_used_at, av.created_at)"
@@ -6798,8 +6812,35 @@ class ArtifactStore:
                 """The files in *picked* that a manifest not in it names."""
                 return {key for key in picked if any(m not in picked for m in namers.get(key, ()))}
 
+            target = int(max_bytes * _EVICT_TO_FRACTION) if max_bytes is not None else 0
+            # What the cap alone took in the last selection: worth taking only while every
+            # version reading its bytes goes too.
+            by_cap: set[tuple[str, int]] = set()
+
             def select(protected: set[tuple[str, int]]) -> dict[tuple[str, int], StoreRow]:
-                """What the sweep takes while *protected* stays."""
+                """What the sweep takes while *protected* stays.
+
+                The cap counts what it takes before the gap, pointer, folder and shared-key
+                rules keep some of it back. One kept back is passed over and the cap goes on
+                to the next, or a store stays over its cap pass after pass. Each round passes
+                over more, so this ends.
+                """
+                passed_over: set[tuple[str, int]] = set()
+                while True:
+                    chosen, capped = pick(protected, passed_over)
+                    kept_back = capped - chosen.keys() - passed_over
+                    left = store_bytes - sum(size for _, size in freed(chosen))
+                    if not kept_back or left <= target:
+                        by_cap.clear()
+                        by_cap.update(capped & chosen.keys())
+                        return chosen
+                    passed_over |= kept_back
+
+            def pick(
+                protected: set[tuple[str, int]], passed_over: set[tuple[str, int]]
+            ) -> tuple[dict[tuple[str, int], StoreRow], set[tuple[str, int]]]:
+                """One round of :func:`select`: what it takes, and what of that the cap
+                chose, offering the cap nothing in *passed_over*."""
                 candidates = [row for row in rows if (row["id"], row["version"]) not in protected]
                 if wanted:
                     missing = wanted - {(row["id"], row["version"]) for row in candidates}
@@ -6827,7 +6868,6 @@ class ArtifactStore:
                 # What the cap takes: of these, a key's readers go together or not at all.
                 capped: set[tuple[str, int]] = set()
                 if max_bytes is not None and store_bytes > max_bytes:
-                    target = int(max_bytes * _EVICT_TO_FRACTION)
                     gone = dict(freed(chosen))
                     remaining = store_bytes - sum(gone.values())
                     by_key = {(row["id"], row["version"]): row for row in candidates}
@@ -6835,7 +6875,7 @@ class ArtifactStore:
                         if remaining <= target:
                             break
                         key = (row["id"], row["version"])
-                        if key in chosen:
+                        if key in chosen or key in passed_over:
                             continue
                         unit = self._folder_unit(key, row["used"], folders, namers, by_key, chosen)
                         capped.update((unit or set()) - chosen.keys())
@@ -6876,7 +6916,7 @@ class ArtifactStore:
                         [row for row in candidates if (row["id"], row["version"]) not in held],
                         holds.canonical,
                     )
-                return chosen
+                return chosen, capped
 
             # A collectable version stops being a root only once the sweep takes it: one
             # the floor, a hold or the gap rule keeps is still a current value, which holds
@@ -6960,7 +7000,6 @@ class ArtifactStore:
             # Metadata first, then blobs, as ``delete_artifact`` does. The reverse order can leave
             # 'ready' rows whose blob is gone after a crash or a raising backend, a corrupt store;
             # losing a blob whose row is gone only wastes bytes.
-            collected: list[tuple[str, int]] = []
             pending: list[tuple[str, int]] = []
             # The batch's deleted versions, whose high water it writes last, just before
             # its commit: a group's claim then never waits for a row lock while the batch
@@ -6997,8 +7036,17 @@ class ArtifactStore:
                 ):
                     protected = guarded()
 
+            def _read_by_one_staying(blob_key: str | None) -> bool:
+                """Whether a version reading *blob_key* stays: one made since the
+                selection, one that stayed, or one held since (the key's owner too)."""
+                if blob_key is None:
+                    return False
+                everyone = readers.get(blob_key, set()) | shared.get(blob_key, set())
+                return any(r not in chosen or r in stayed or r in protected for r in everyone)
+
             in_batch = 0
             batch_began = 0.0
+            readers: dict[str, set[tuple[str, int]]] = {}
             for group in groups:
                 # Committed in batches: one transaction over a large sweep holds SQLite's write
                 # lock long enough to stall every writer behind it. A group is never split, so
@@ -7029,11 +7077,26 @@ class ArtifactStore:
                     holds = self._holds(conn, current_values=not collect_latest)
                     results = self._results_of(conn, tracked)
                     protected = guarded()
+                    # A version made ready since the selection may read the bytes the cap
+                    # takes, which then free nothing; none comes to read them in a batch.
+                    readers = self._readers_of(
+                        conn, {key_of[key] for key in by_cap if key in key_of}
+                    )
                     # After the re-read: one that alone outlasted the cap would leave a
                     # batch of one group, and a re-read per group.
                     batch_began = time.monotonic()
                     in_batch = 0
                 in_batch += len(group)
+                if any(
+                    key in by_cap and _read_by_one_staying(key_of.get(key))
+                    for key in ((row["id"], row["version"]) for row in group)
+                ):
+                    logger.info(
+                        "garbage_collect: keeping %s, read by a version that stays.",
+                        ", ".join(f"{row['id']}@v={row['version']}" for row in group),
+                    )
+                    stay(*((row["id"], row["version"]) for row in group))
+                    continue
                 claimed = self._take(conn, group, protected, stayed, namers)
                 if claimed is None:
                     stay(*((row["id"], row["version"]) for row in group))
@@ -7057,6 +7120,19 @@ class ArtifactStore:
             conn.commit()
             # Only rows whose delete committed lose their bytes.
             collected.extend(pending)
+        except Exception:
+            conn.close()
+            # The batches that committed left no row to find their bytes by again: they go
+            # now or never. Best effort, so the sweep's own error is the one raised.
+            if collected:
+                try:
+                    self._drop_unread(collected)
+                except Exception:
+                    logger.exception(
+                        "garbage_collect: the bytes of %d committed deletes stay orphaned",
+                        len(collected),
+                    )
+            raise
         finally:
             conn.close()
 
@@ -7079,6 +7155,21 @@ class ArtifactStore:
             "recent_bytes": recent_bytes,
             "dry_run": False,
         }
+
+    @staticmethod
+    def _readers_of(
+        conn: StoreConnection, keys: Collection[str]
+    ) -> dict[str, set[tuple[str, int]]]:
+        """The versions reading each of *keys* through ``blob_of``, now."""
+        readers: dict[str, set[tuple[str, int]]] = {}
+        for chunk in _chunks(sorted(keys)):
+            marks = ", ".join("?" for _ in chunk)
+            for row in conn.execute(
+                f"SELECT id, version, blob_of FROM artifact_versions WHERE blob_of IN ({marks})",
+                list(chunk),
+            ).fetchall():
+                readers.setdefault(row["blob_of"], set()).add((row["id"], row["version"]))
+        return readers
 
     @staticmethod
     def _shared_keys(conn: StoreConnection) -> dict[str, set[tuple[str, int]]]:
