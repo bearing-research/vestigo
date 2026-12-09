@@ -5,6 +5,8 @@ All notable changes to vestigo are recorded here. The format follows
 
 ## Unreleased
 
+## 0.10.0 - 2026-12-09
+
 ### Added
 
 - `garbage_collect` returns `current_bytes` and `recent_bytes` on every pass, dry runs
@@ -65,8 +67,8 @@ All notable changes to vestigo are recorded here. The format follows
   as it selected it, so a copy made between the two goes with it. (#143)
 - `set_tag`, `delete_tag` and `set_definitions` lock a version or tag row a sweep's
   claim locks and then take another lock, and on Postgres could deadlock with a
-  sweep's batch. They, and `retire_ready`, now hold sweeps off before their first lock. `set_definitions` updates its versions in sorted
-  order. (#148)
+  sweep's batch. They, and `retire_ready`, now hold sweeps off before their first
+  lock. `set_definitions` updates its versions in sorted order. (#148)
 - A sweep's selection counts a requirement of a failed version, as its claim does: a dry
   run named the failed version, and the versions the gap rule kept with it, which the
   sweep then kept, pass after pass. (#148)
