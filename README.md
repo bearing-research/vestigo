@@ -31,6 +31,9 @@ consumer, and imports nothing of it. *Vestigo* is Latin for "I track down, I tra
   compare-and-set and approval, in the same transaction as the release it points at.
 - **Retention.** Pins, retention roots and required edges hold versions; garbage
   collection takes only what nothing holds, safely beside concurrent writers.
+- **Guards.** On Postgres, optional triggers make the database itself refuse rewriting
+  a finished version, deleting a held one, or truncating a ledger table, plain SQL
+  included.
 - **PyTorch checkpoints** (`vestigo.torch`): each checkpoint is a release over
   torch-checkpointing, with resume, branches, lineage, many ranks, inputs pinned to
   their bytes, and optional Ed25519 signatures.

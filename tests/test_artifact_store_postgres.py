@@ -3110,6 +3110,20 @@ class TestGuardsRefuseRewritingTheTrail:
             _direct(postgres_dsn, f"UPDATE artifact_versions SET {assignment}")
         assert guarded.get_artifact("v", version).provenance_hash == "prov-v"
 
+    @pytest.mark.parametrize(
+        "assignment",
+        [
+            "blob_of = 'other@v=1'",
+            "superseded_by = 'other@v=1'",
+            "blob_attempt = repeat('c', 32)",
+        ],
+    )
+    def test_a_finished_version_keeps_the_bytes_it_reads(self, guarded, postgres_dsn, assignment):
+        _ready(guarded, "v", "prov-v")
+
+        with pytest.raises(psycopg.errors.TriggeredActionException, match="bytes it reads"):
+            _direct(postgres_dsn, f"UPDATE artifact_versions SET {assignment}")
+
     def test_a_superseded_version_keeps_it_too(self, guarded, postgres_dsn):
         _ready(guarded, "v", "prov-v")
         _ready(guarded, "v", "prov-v")
@@ -3158,6 +3172,18 @@ class TestGuardsRefuseRewritingTheTrail:
             with pytest.raises(psycopg.errors.TriggeredActionException, match="held by"):
                 conn.execute("DELETE FROM public.artifact_versions")
 
+    def test_a_table_of_the_sessions_own_does_not_stand_in_for_the_roots(
+        self, guarded, postgres_dsn
+    ):
+        version = _ready(guarded, "v", "prov-v").version
+        guarded.retain("v", version, kind="pin", holder="audit")
+
+        with psycopg.connect(postgres_dsn, autocommit=True) as conn:
+            # Searched first by an unqualified name, unless the function says otherwise.
+            conn.execute("CREATE TEMP TABLE retention_roots (artifact_id TEXT, version INT)")
+            with pytest.raises(psycopg.errors.TriggeredActionException, match="held by"):
+                conn.execute("DELETE FROM public.artifact_versions")
+
     def test_no_ledger_table_is_emptied_in_one_go(self, guarded, postgres_dsn):
         every = [name for name, _ in LEDGER_TABLES] + list(TRANSIENT_TABLES)
 
@@ -3168,8 +3194,41 @@ class TestGuardsRefuseRewritingTheTrail:
                 _direct(postgres_dsn, f"TRUNCATE {table} CASCADE")
 
 
+class TestInstallingGuards:
+    def test_a_trigger_a_migration_dropped_is_made_again(self, guarded, postgres_dsn):
+        _direct(postgres_dsn, "DROP TRIGGER vestigo_guard_truncate ON retention_roots")
+        _direct(postgres_dsn, "TRUNCATE retention_roots")
+
+        guarded.install_guards()
+        with pytest.raises(psycopg.errors.TriggeredActionException):
+            _direct(postgres_dsn, "TRUNCATE retention_roots")
+
+    def test_installing_again_waits_for_no_writer(self, guarded, postgres_dsn):
+        _ready(guarded, "v", "prov-v")
+        with psycopg.connect(postgres_dsn) as writer:
+            writer.execute("UPDATE artifact_versions SET last_used_at = 1")
+            # A trigger made or dropped would wait for this transaction's table lock, then
+            # give up at the store's lock timeout.
+            assert "artifact_versions" in guarded.install_guards()
+            writer.rollback()
+
+    def test_an_empty_digest_may_be_filled(self, store, postgres_dsn):
+        version = _ready(store, "v", "prov-v").version
+        _direct(postgres_dsn, "UPDATE artifact_versions SET content_sha256 = ''")
+        store.install_guards()
+
+        _direct(postgres_dsn, "UPDATE artifact_versions SET content_sha256 = repeat('a', 64)")
+        assert store.get_artifact("v", version).content_sha256 == "a" * 64
+
+
 class TestGuardsLetTheStoreWork:
     """Every write the store makes to a version passes the guards."""
+
+    def test_equal_bytes_are_shared(self, guarded):
+        first = _ready(guarded, "first", "prov-first")
+        second = _ready(guarded, "second", "prov-second")
+
+        assert guarded._blob_key("second", second.version) == ("first", first.version)
 
     def test_finalize_supersede_refresh_and_promote(self, guarded):
         first = _ready(guarded, "v", "prov-v")

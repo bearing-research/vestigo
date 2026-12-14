@@ -1467,12 +1467,15 @@ def _newer_schema_error(current: int) -> StoreSchemaMismatch:
 
 # Postgres triggers install_guards puts on the ledger. They raise SQLSTATE 09000
 # (triggered_action_exception), which no error the store catches covers. Each function
-# keeps the search_path it was made under, so a session searching elsewhere still finds
-# the ledger's retention_roots. A finished version's content_sha256 and input_versions
-# may still be filled in where empty: content_digest and an import do that.
-_GUARD_SQL = """
+# searches the ledger's schema alone ({schema}, then pg_temp last), so a role's own
+# schema or a temporary table cannot stand in for retention_roots. Where a finished
+# version reads its bytes may move only as the store moves it: a share fills blob_of
+# once, with a key that holds these bytes, and a pointer whose canonical goes clears
+# superseded_by for a copy of its own (blob_attempt). Its content_sha256 and
+# input_versions may be filled where empty, as content_digest and an import do.
+_GUARD_FUNCTIONS_SQL = """
 CREATE OR REPLACE FUNCTION vestigo_guard_finished_version() RETURNS trigger
-LANGUAGE plpgsql SET search_path FROM CURRENT AS $guard$
+LANGUAGE plpgsql SET search_path = {schema}, pg_temp AS $guard$
 BEGIN
     IF OLD.state IN ('ready', 'superseded') AND (
         NEW.state NOT IN ('ready', 'superseded')
@@ -1482,13 +1485,30 @@ BEGIN
         OR NEW.provenance_hash IS DISTINCT FROM OLD.provenance_hash
         OR NEW.transform_spec IS DISTINCT FROM OLD.transform_spec
         OR NEW.principal IS DISTINCT FROM OLD.principal
-        OR (OLD.content_sha256 IS NOT NULL
+        OR (COALESCE(OLD.content_sha256, '') <> ''
             AND NEW.content_sha256 IS DISTINCT FROM OLD.content_sha256)
         OR (COALESCE(OLD.input_versions, '') <> ''
             AND NEW.input_versions IS DISTINCT FROM OLD.input_versions)
+        OR (NEW.blob_of IS DISTINCT FROM OLD.blob_of AND (OLD.blob_of IS NOT NULL
+            OR NOT EXISTS (
+                -- What _equal_bytes would share: a holder of its tenant, these bytes,
+                -- under a key no attempt writes.
+                SELECT 1 FROM artifact_versions av
+                WHERE av.content_sha256 = NEW.content_sha256
+                  AND av.byte_size = NEW.byte_size
+                  AND COALESCE(av.tenant, '') = COALESCE(NEW.tenant, '')
+                  AND av.state IN ('ready', 'superseded') AND av.minted = 0
+                  AND av.superseded_by IS NULL
+                  AND (av.blob_of IS NOT NULL OR av.blob_attempt IS NULL)
+                  AND NOT (av.id = NEW.id AND av.version = NEW.version)
+                  AND COALESCE(av.blob_of, av.id || '@v=' || av.version) = NEW.blob_of)))
+        OR (NEW.superseded_by IS NOT NULL
+            AND NEW.superseded_by IS DISTINCT FROM OLD.superseded_by)
+        OR (NEW.blob_attempt IS DISTINCT FROM OLD.blob_attempt
+            AND NOT (OLD.superseded_by IS NOT NULL AND NEW.superseded_by IS NULL))
     ) THEN
-        RAISE EXCEPTION 'vestigo guard: %@v=% is %, so its identity, hash, inputs, '
-            'settings and principal stay as they are', OLD.id, OLD.version, OLD.state
+        RAISE EXCEPTION 'vestigo guard: %@v=% is %, so what it recorded and the bytes '
+            'it reads stay as they are', OLD.id, OLD.version, OLD.state
             USING ERRCODE = 'triggered_action_exception';
     END IF;
     RETURN NEW;
@@ -1496,7 +1516,7 @@ END
 $guard$;
 
 CREATE OR REPLACE FUNCTION vestigo_guard_held_version() RETURNS trigger
-LANGUAGE plpgsql SET search_path FROM CURRENT AS $guard$
+LANGUAGE plpgsql SET search_path = {schema}, pg_temp AS $guard$
 BEGIN
     IF EXISTS (SELECT 1 FROM retention_roots
                WHERE artifact_id = OLD.id AND version = OLD.version) THEN
@@ -1509,27 +1529,25 @@ END
 $guard$;
 
 CREATE OR REPLACE FUNCTION vestigo_guard_truncate() RETURNS trigger
-LANGUAGE plpgsql AS $guard$
+LANGUAGE plpgsql SET search_path = {schema}, pg_temp AS $guard$
 BEGIN
     RAISE EXCEPTION 'vestigo guard: % is not emptied in one go', TG_TABLE_NAME
         USING ERRCODE = 'triggered_action_exception';
 END
 $guard$;
-
-DROP TRIGGER IF EXISTS vestigo_guard_finished_version ON artifact_versions;
-CREATE TRIGGER vestigo_guard_finished_version BEFORE UPDATE ON artifact_versions
-FOR EACH ROW EXECUTE FUNCTION vestigo_guard_finished_version();
-
-DROP TRIGGER IF EXISTS vestigo_guard_held_version ON artifact_versions;
-CREATE TRIGGER vestigo_guard_held_version BEFORE DELETE ON artifact_versions
-FOR EACH ROW EXECUTE FUNCTION vestigo_guard_held_version();
 """
 
-_GUARD_TRUNCATE_SQL = """
-DROP TRIGGER IF EXISTS vestigo_guard_truncate ON {table};
-CREATE TRIGGER vestigo_guard_truncate BEFORE TRUNCATE ON {table}
-FOR EACH STATEMENT EXECUTE FUNCTION vestigo_guard_truncate();
-"""
+# (trigger and its function, table or None for every ledger table, event, ROW or
+# STATEMENT). Made only where missing.
+_GUARD_TRIGGERS: tuple[tuple[str, str | None, str, str], ...] = (
+    ("vestigo_guard_finished_version", "artifact_versions", "UPDATE", "ROW"),
+    ("vestigo_guard_held_version", "artifact_versions", "DELETE", "ROW"),
+    ("vestigo_guard_truncate", None, "TRUNCATE", "STATEMENT"),
+)
+
+
+def _quote_identifier(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
 
 
 _SCHEMA_SQL = """
@@ -7653,33 +7671,42 @@ class ArtifactStore:
 
         Once installed, even direct SQL cannot change a ``ready`` or ``superseded``
         version's id, version, tenant, provenance hash, transform spec, principal, a
-        recorded ``content_sha256`` or ``input_versions``, nor move it back to
-        ``building`` or ``failed``; cannot delete a version a retention root (a pin among
-        them) holds; and cannot ``TRUNCATE`` a ledger table. Every store call keeps
-        working: none does any of these. A role that owns the tables can still drop the
-        triggers, so the guard binds a role that does not.
+        recorded ``content_sha256`` or ``input_versions``, or the bytes it reads, nor move
+        it back to ``building`` or ``failed``; cannot delete a version a retention root
+        (a pin among them) holds; and cannot ``TRUNCATE`` a ledger table. Every store
+        call keeps working: none does any of these. A role that owns the tables can
+        still drop the triggers, so the guard binds a role that does not.
 
-        Only tables that exist are guarded against ``TRUNCATE``: call it once the stores
-        you use (builds, releases, the graph) have opened, and again after an upgrade.
-        Returns the tables so guarded.
+        Making a trigger locks its table, so the first install, and one after an upgrade
+        whose migration rebuilt a table, runs while no writer does; an install that finds
+        every trigger in place only replaces the functions. Only tables that exist are
+        guarded against ``TRUNCATE``: call it once the stores you use (builds, releases,
+        the graph) have opened. Returns the tables so guarded.
 
         Raises:
             ValueError: The store is not on Postgres.
         """
         if self._dialect.name != "postgres":
             raise ValueError("guards are Postgres triggers; this store is on SQLite")
+        every = [name for name, _ in LEDGER_TABLES] + list(TRANSIENT_TABLES)
         conn = self._get_connection()
         try:
             # One installer at a time: two would race on the same triggers.
             self._dialect.begin_write(conn, "vestigo/guards")
-            conn.executescript(_GUARD_SQL)
-            guarded = [
-                table
-                for table in [name for name, _ in LEDGER_TABLES] + list(TRANSIENT_TABLES)
-                if self._dialect.schema_exists(conn, table)
-            ]
-            for table in guarded:
-                conn.executescript(_GUARD_TRUNCATE_SQL.format(table=table))
+            schema = one(conn.execute("SELECT current_schema() AS name"))["name"]
+            conn.executescript(_GUARD_FUNCTIONS_SQL.format(schema=_quote_identifier(schema)))
+            guarded = [table for table in every if self._dialect.schema_exists(conn, table)]
+            for trigger, only, event, level in _GUARD_TRIGGERS:
+                for table in [only] if only is not None else guarded:
+                    if not conn.execute(
+                        "SELECT 1 FROM pg_catalog.pg_trigger "
+                        "WHERE tgrelid = to_regclass(?) AND tgname = ?",
+                        (f"{_quote_identifier(schema)}.{table}", trigger),
+                    ).fetchone():
+                        conn.executescript(
+                            f"CREATE TRIGGER {trigger} BEFORE {event} ON {table} "
+                            f"FOR EACH {level} EXECUTE FUNCTION {trigger}()"
+                        )
             conn.commit()
         finally:
             conn.close()

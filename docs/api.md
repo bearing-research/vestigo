@@ -13,8 +13,8 @@ The package exports nothing at its top level; a consumer imports each module.
   `require`, `requires=` on `create_artifact`)
   and audit log; `list_artifacts` and `stats` with `exclude_id_prefix=`, which
   leaves out the versions whose id starts with it (a consumer's bookkeeping);
-  `install_guards()` (Postgres), triggers that refuse rewriting a finished version,
-  deleting a held one or truncating a ledger table, for anyone;
+  `install_guards()` (Postgres), triggers that refuse rewriting a finished version or
+  the bytes it reads, deleting a held one or truncating a ledger table, for anyone;
   `finalize_canonical_together` for the `StagedVersion` records (a `building`
   version whose bytes are written) that a release's `accept` also takes. A version
   that either one makes ready reads the bytes of another version of its tenant with
