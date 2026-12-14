@@ -519,6 +519,32 @@ class TestBlobIO:
         with pytest.raises(BlobNotVerified):
             backend_store.read_blob("second", second, verify=True)
 
+    def test_a_verified_read_follows_a_pointer_to_its_canonical(self, backend_store):
+        # Another id finishing the same computation is superseded onto the first.
+        canonical = _finished(backend_store, "canonical", "prov-same")
+        pointer = _finished(backend_store, "pointer", "prov-same")
+        assert backend_store.get_artifact("pointer", pointer).state == "superseded"
+        assert backend_store.read_blob("pointer", pointer, verify=True) == _ipc_bytes(1)
+
+        backend_store.blob_store.write_blob("canonical", canonical, _ipc_bytes(2))
+        with pytest.raises(BlobNotVerified, match="hash to"):
+            backend_store.read_blob("pointer", pointer, verify=True)
+
+    def test_a_pointer_made_before_its_canonical_had_a_digest_checks_the_canonicals(
+        self, backend_store
+    ):
+        canonical = _finished(backend_store, "canonical", "prov-same")
+        pointer = _finished(backend_store, "pointer", "prov-same")
+        conn = backend_store._get_connection()
+        try:
+            conn.execute("UPDATE artifact_versions SET content_sha256 = NULL")
+            conn.commit()
+        finally:
+            conn.close()
+        backend_store.content_digest("canonical", canonical)
+
+        assert backend_store.read_blob("pointer", pointer, verify=True) == _ipc_bytes(1)
+
     def test_a_verified_read_of_missing_bytes_is_none(self, backend_store):
         version = _finished(backend_store, "gone", "prov-gone")
         backend_store.blob_store.delete_blob("gone", version)
