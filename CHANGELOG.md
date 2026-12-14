@@ -11,7 +11,7 @@ All notable changes to vestigo are recorded here. The format follows
   new `BlobNotVerified` unless they match the version's recorded `content_sha256`,
   through a pointer or shared bytes alike, or when the version records no digest or is
   not ready or superseded. Missing bytes, and a version with no row, read as `None`; a
-  build attempt's bytes cannot be read verified.
+  build attempt's bytes cannot be read verified. (#151)
 
 ## 0.10.0 - 2026-12-09
 
