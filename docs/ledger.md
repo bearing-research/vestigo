@@ -358,6 +358,23 @@ take. `release(...)` drops a root. A version that needs others beside its inputs
 (the files of a folder, a manifest's parts) declares them with `requires=` on
 `create_artifact`, and a kept version keeps them.
 
+## Guards on Postgres
+
+The store never rewrites a finished version, and its deletes spare what a root holds.
+On Postgres, `store.install_guards()` makes the database refuse those for anyone, plain
+SQL included: changing a `ready` or `superseded` version's id, version, tenant,
+provenance hash, transform spec, principal, recorded digest or lineage, or moving it
+back to `building` or `failed`; deleting a version a retention root holds (release the
+root first); and `TRUNCATE` on any ledger table. A digest or lineage still empty on an
+older row may be filled in, as `content_digest` and an import do. A refusal raises
+SQLSTATE `09000` (`psycopg.errors.TriggeredActionException`).
+
+Install them once per database, as a role that owns the tables, after the stores you
+use (builds, releases, the graph) have made theirs: only tables that exist are guarded
+against `TRUNCATE`. Installing again is harmless but locks each table briefly, so do it
+at deployment or after an upgrade, not on every open. The owner can still drop the
+triggers; the guard binds an application role that does not own the tables.
+
 ## Where to go next
 
 - The module list and every export: the [API reference](api.md).

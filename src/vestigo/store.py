@@ -44,6 +44,7 @@ from vestigo.sql_backend import (
     StoreRow,
     one,
 )
+from vestigo.tables import LEDGER_TABLES, TRANSIENT_TABLES
 
 if TYPE_CHECKING:
     from vestigo.blob_store import BlobStore
@@ -1462,6 +1463,73 @@ def _newer_schema_error(current: int) -> StoreSchemaMismatch:
         f"supports ({_LATEST_SCHEMA_VERSION}). Upgrade the application, or restore a "
         "backup taken before the upgrade."
     )
+
+
+# Postgres triggers install_guards puts on the ledger. They raise SQLSTATE 09000
+# (triggered_action_exception), which no error the store catches covers. Each function
+# keeps the search_path it was made under, so a session searching elsewhere still finds
+# the ledger's retention_roots. A finished version's content_sha256 and input_versions
+# may still be filled in where empty: content_digest and an import do that.
+_GUARD_SQL = """
+CREATE OR REPLACE FUNCTION vestigo_guard_finished_version() RETURNS trigger
+LANGUAGE plpgsql SET search_path FROM CURRENT AS $guard$
+BEGIN
+    IF OLD.state IN ('ready', 'superseded') AND (
+        NEW.state NOT IN ('ready', 'superseded')
+        OR NEW.id IS DISTINCT FROM OLD.id
+        OR NEW.version IS DISTINCT FROM OLD.version
+        OR NEW.tenant IS DISTINCT FROM OLD.tenant
+        OR NEW.provenance_hash IS DISTINCT FROM OLD.provenance_hash
+        OR NEW.transform_spec IS DISTINCT FROM OLD.transform_spec
+        OR NEW.principal IS DISTINCT FROM OLD.principal
+        OR (OLD.content_sha256 IS NOT NULL
+            AND NEW.content_sha256 IS DISTINCT FROM OLD.content_sha256)
+        OR (COALESCE(OLD.input_versions, '') <> ''
+            AND NEW.input_versions IS DISTINCT FROM OLD.input_versions)
+    ) THEN
+        RAISE EXCEPTION 'vestigo guard: %@v=% is %, so its identity, hash, inputs, '
+            'settings and principal stay as they are', OLD.id, OLD.version, OLD.state
+            USING ERRCODE = 'triggered_action_exception';
+    END IF;
+    RETURN NEW;
+END
+$guard$;
+
+CREATE OR REPLACE FUNCTION vestigo_guard_held_version() RETURNS trigger
+LANGUAGE plpgsql SET search_path FROM CURRENT AS $guard$
+BEGIN
+    IF EXISTS (SELECT 1 FROM retention_roots
+               WHERE artifact_id = OLD.id AND version = OLD.version) THEN
+        RAISE EXCEPTION 'vestigo guard: %@v=% is held by a retention root; '
+            'release it first', OLD.id, OLD.version
+            USING ERRCODE = 'triggered_action_exception';
+    END IF;
+    RETURN OLD;
+END
+$guard$;
+
+CREATE OR REPLACE FUNCTION vestigo_guard_truncate() RETURNS trigger
+LANGUAGE plpgsql AS $guard$
+BEGIN
+    RAISE EXCEPTION 'vestigo guard: % is not emptied in one go', TG_TABLE_NAME
+        USING ERRCODE = 'triggered_action_exception';
+END
+$guard$;
+
+DROP TRIGGER IF EXISTS vestigo_guard_finished_version ON artifact_versions;
+CREATE TRIGGER vestigo_guard_finished_version BEFORE UPDATE ON artifact_versions
+FOR EACH ROW EXECUTE FUNCTION vestigo_guard_finished_version();
+
+DROP TRIGGER IF EXISTS vestigo_guard_held_version ON artifact_versions;
+CREATE TRIGGER vestigo_guard_held_version BEFORE DELETE ON artifact_versions
+FOR EACH ROW EXECUTE FUNCTION vestigo_guard_held_version();
+"""
+
+_GUARD_TRUNCATE_SQL = """
+DROP TRIGGER IF EXISTS vestigo_guard_truncate ON {table};
+CREATE TRIGGER vestigo_guard_truncate BEFORE TRUNCATE ON {table}
+FOR EACH STATEMENT EXECUTE FUNCTION vestigo_guard_truncate();
+"""
 
 
 _SCHEMA_SQL = """
@@ -7579,6 +7647,43 @@ class ArtifactStore:
             return cursor.rowcount
         finally:
             conn.close()
+
+    def install_guards(self) -> list[str]:
+        """Install Postgres triggers that refuse what no store call does; idempotent.
+
+        Once installed, even direct SQL cannot change a ``ready`` or ``superseded``
+        version's id, version, tenant, provenance hash, transform spec, principal, a
+        recorded ``content_sha256`` or ``input_versions``, nor move it back to
+        ``building`` or ``failed``; cannot delete a version a retention root (a pin among
+        them) holds; and cannot ``TRUNCATE`` a ledger table. Every store call keeps
+        working: none does any of these. A role that owns the tables can still drop the
+        triggers, so the guard binds a role that does not.
+
+        Only tables that exist are guarded against ``TRUNCATE``: call it once the stores
+        you use (builds, releases, the graph) have opened, and again after an upgrade.
+        Returns the tables so guarded.
+
+        Raises:
+            ValueError: The store is not on Postgres.
+        """
+        if self._dialect.name != "postgres":
+            raise ValueError("guards are Postgres triggers; this store is on SQLite")
+        conn = self._get_connection()
+        try:
+            # One installer at a time: two would race on the same triggers.
+            self._dialect.begin_write(conn, "vestigo/guards")
+            conn.executescript(_GUARD_SQL)
+            guarded = [
+                table
+                for table in [name for name, _ in LEDGER_TABLES] + list(TRANSIENT_TABLES)
+                if self._dialect.schema_exists(conn, table)
+            ]
+            for table in guarded:
+                conn.executescript(_GUARD_TRUNCATE_SQL.format(table=table))
+            conn.commit()
+        finally:
+            conn.close()
+        return guarded
 
     def verify_artifacts(self, tenant: str | None = None) -> list[VerifyFinding]:
         """Check every ready or superseded artifact's blob against its metadata.
