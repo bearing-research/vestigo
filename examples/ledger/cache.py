@@ -85,7 +85,8 @@ def main() -> None:
         store.set_name("word-counts", counts.id, counts.version)
         named = store.resolve_name("word-counts")
         assert named is not None
-        data = store.read_blob(named.id, named.version) or b""
+        # Checked against the digest recorded when it was stored.
+        data = store.read_blob(named.id, named.version, verify=True) or b""
         print(f"word-counts -> {named.id}@v={named.version}: {data.decode()}")
         print(f"its inputs {json.loads(named.input_versions or '{}')}")
         readers = store.find_dependents(clean.id, clean.version)

@@ -131,7 +131,11 @@ if hit is None:
 `schema_json`, `row_count` and `byte_size` describe the bytes. vestigo stores them and
 does not parse the bytes. `register_validator(content_type, validate)` teaches
 `verify_artifacts` to check one format. Without a validator, a blob is checked against
-its digest only.
+its digest only. One read can check its own bytes: `read_blob(id, version, verify=True)`
+hashes them and raises `BlobNotVerified` unless they match the version's recorded
+`content_sha256`, or when it records none (a row from before the column) or is neither
+`ready` nor `superseded`. Missing bytes, and a version with no row, read as `None`, as
+they do unverified.
 
 ## Names, aliases and tags
 

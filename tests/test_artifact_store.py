@@ -39,6 +39,7 @@ from vestigo.store import (
     ArtifactNotFoundError,
     ArtifactStore,
     ArtifactVersion,
+    BlobNotVerified,
     ImportStagingLost,
     NameStatus,
     StagedVersion,
@@ -480,6 +481,95 @@ class TestBlobIO:
 
         assert backend_store.content_digest("empty", version) is None
         assert backend_store.content_digest("missing", 1) is None
+
+    def test_a_verified_read_returns_bytes_that_match_their_digest(self, backend_store):
+        version = _finished(backend_store, "kept", "prov-kept")
+
+        assert backend_store.read_blob("kept", version, verify=True) == _ipc_bytes(1)
+
+    def test_a_verified_read_refuses_bytes_changed_in_place(self, backend_store):
+        version = _finished(backend_store, "changed", "prov-changed")
+        backend_store.blob_store.write_blob("changed", version, _ipc_bytes(2))
+
+        with pytest.raises(BlobNotVerified, match="hash to"):
+            backend_store.read_blob("changed", version, verify=True)
+        # Unverified, the read is as before.
+        assert backend_store.read_blob("changed", version) == _ipc_bytes(2)
+
+    def test_a_verified_read_refuses_a_version_that_records_no_digest(self, backend_store):
+        version = _finished(backend_store, "older", "prov-older")
+        conn = backend_store._get_connection()
+        try:
+            conn.execute("UPDATE artifact_versions SET content_sha256 = NULL")
+            conn.commit()
+        finally:
+            conn.close()
+
+        with pytest.raises(BlobNotVerified, match="no digest"):
+            backend_store.read_blob("older", version, verify=True)
+
+    def test_a_verified_read_checks_the_bytes_another_version_stored(self, backend_store):
+        # Equal bytes are stored once: the second version reads the first one's.
+        first = _finished(backend_store, "first", "prov-first")
+        second = _finished(backend_store, "second", "prov-second")
+        assert backend_store._blob_key("second", second) == ("first", first)
+        assert backend_store.read_blob("second", second, verify=True) == _ipc_bytes(1)
+
+        backend_store.blob_store.write_blob("first", first, _ipc_bytes(3))
+        with pytest.raises(BlobNotVerified):
+            backend_store.read_blob("second", second, verify=True)
+
+    def test_a_verified_read_follows_a_pointer_to_its_canonical(self, backend_store):
+        # Another id finishing the same computation is superseded onto the first.
+        canonical = _finished(backend_store, "canonical", "prov-same")
+        pointer = _finished(backend_store, "pointer", "prov-same")
+        assert backend_store.get_artifact("pointer", pointer).state == "superseded"
+        assert backend_store.read_blob("pointer", pointer, verify=True) == _ipc_bytes(1)
+
+        backend_store.blob_store.write_blob("canonical", canonical, _ipc_bytes(2))
+        with pytest.raises(BlobNotVerified, match="hash to"):
+            backend_store.read_blob("pointer", pointer, verify=True)
+
+    def test_a_pointer_made_before_its_canonical_had_a_digest_checks_the_canonicals(
+        self, backend_store
+    ):
+        canonical = _finished(backend_store, "canonical", "prov-same")
+        pointer = _finished(backend_store, "pointer", "prov-same")
+        conn = backend_store._get_connection()
+        try:
+            conn.execute("UPDATE artifact_versions SET content_sha256 = NULL")
+            conn.commit()
+        finally:
+            conn.close()
+        backend_store.content_digest("canonical", canonical)
+
+        assert backend_store.read_blob("pointer", pointer, verify=True) == _ipc_bytes(1)
+
+    def test_a_verified_read_of_missing_bytes_is_none(self, backend_store):
+        version = _finished(backend_store, "gone", "prov-gone")
+        backend_store.blob_store.delete_blob("gone", version)
+
+        assert backend_store.read_blob("gone", version, verify=True) is None
+
+    def test_a_verified_read_refuses_a_version_still_building(self, backend_store):
+        version = backend_store.create_artifact("building", "prov-building")
+        backend_store.write_blob("building", version, _ipc_bytes(1))
+
+        with pytest.raises(BlobNotVerified, match="is building"):
+            backend_store.read_blob("building", version, verify=True)
+
+    def test_a_verified_read_of_a_version_with_no_row_is_none(self, backend_store):
+        # Bytes a failed delete left behind belong to no version.
+        backend_store.blob_store.write_blob("orphan", 1, _ipc_bytes(1))
+
+        assert backend_store.read_blob("orphan", 1, verify=True) is None
+
+    def test_an_attempt_is_not_read_verified(self, backend_store):
+        version = backend_store.create_artifact("built", "prov-built")
+        backend_store.write_blob("built", version, _ipc_bytes(1), attempt=_WINNER)
+
+        with pytest.raises(ValueError, match="attempt"):
+            backend_store.read_blob("built", version, attempt=_WINNER, verify=True)
 
 
 _WINNER = "a" * 32
