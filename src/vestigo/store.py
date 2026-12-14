@@ -44,6 +44,7 @@ from vestigo.sql_backend import (
     StoreRow,
     one,
 )
+from vestigo.tables import LEDGER_TABLES, TRANSIENT_TABLES
 
 if TYPE_CHECKING:
     from vestigo.blob_store import BlobStore
@@ -1471,6 +1472,100 @@ def _newer_schema_error(current: int) -> StoreSchemaMismatch:
         f"supports ({_LATEST_SCHEMA_VERSION}). Upgrade the application, or restore a "
         "backup taken before the upgrade."
     )
+
+
+# Postgres triggers install_guards puts on the ledger. They raise SQLSTATE 09000
+# (triggered_action_exception), which no error the store catches covers. Each function
+# searches the ledger's schema alone ({schema}, then pg_temp last), so a role's own
+# schema or a temporary table cannot stand in for retention_roots. Where a finished
+# version reads its bytes may move only as the store moves it: a share fills blob_of
+# once, with a key holding the bytes it recorded, and a pointer whose canonical goes
+# clears superseded_by for a copy of its own (blob_attempt). Its content_sha256,
+# input_versions and definition_id may be filled where empty, as content_digest, an
+# import and set_definitions do; last_used_at and ready or superseded move freely.
+_GUARD_FUNCTIONS_SQL = """
+CREATE OR REPLACE FUNCTION vestigo_guard_finished_version() RETURNS trigger
+LANGUAGE plpgsql SET search_path = {schema}, pg_temp AS $guard$
+BEGIN
+    IF OLD.state IN ('ready', 'superseded') AND (
+        NEW.state NOT IN ('ready', 'superseded')
+        OR (NEW.state = 'ready' AND NEW.superseded_by IS NOT NULL)
+        OR (NEW.id, NEW.version, NEW.tenant, NEW.provenance_hash, NEW.transform_spec,
+            NEW.principal, NEW.schema_json, NEW.row_count, NEW.byte_size, NEW.created_at,
+            NEW.minted, NEW.release_id, NEW.computation_key)
+           IS DISTINCT FROM
+           (OLD.id, OLD.version, OLD.tenant, OLD.provenance_hash, OLD.transform_spec,
+            OLD.principal, OLD.schema_json, OLD.row_count, OLD.byte_size, OLD.created_at,
+            OLD.minted, OLD.release_id, OLD.computation_key)
+        OR (COALESCE(OLD.content_sha256, '') <> ''
+            AND NEW.content_sha256 IS DISTINCT FROM OLD.content_sha256)
+        OR (COALESCE(OLD.input_versions, '') <> ''
+            AND NEW.input_versions IS DISTINCT FROM OLD.input_versions)
+        OR (OLD.definition_id IS NOT NULL
+            AND NEW.definition_id IS DISTINCT FROM OLD.definition_id)
+        OR (NEW.blob_of IS DISTINCT FROM OLD.blob_of AND (OLD.blob_of IS NOT NULL
+            OR COALESCE(OLD.content_sha256, '') = ''
+            OR NOT EXISTS (
+                -- What _equal_bytes would share: a holder of its tenant with the bytes
+                -- this version recorded, under a key no attempt writes.
+                SELECT 1 FROM artifact_versions av
+                WHERE av.content_sha256 = OLD.content_sha256
+                  AND av.byte_size = OLD.byte_size
+                  AND COALESCE(av.tenant, '') = COALESCE(OLD.tenant, '')
+                  AND av.state IN ('ready', 'superseded') AND av.minted = 0
+                  AND av.superseded_by IS NULL
+                  AND (av.blob_of IS NOT NULL OR av.blob_attempt IS NULL)
+                  AND NOT (av.id = OLD.id AND av.version = OLD.version)
+                  AND COALESCE(av.blob_of, av.id || '@v=' || av.version) = NEW.blob_of)))
+        OR (NEW.superseded_by IS NOT NULL
+            AND NEW.superseded_by IS DISTINCT FROM OLD.superseded_by)
+        -- A pointer's canonical going: the pointer takes a copy under an attempt key.
+        OR (OLD.superseded_by IS NOT NULL AND NEW.superseded_by IS NULL
+            AND NEW.blob_attempt IS NULL)
+        OR (NEW.blob_attempt IS DISTINCT FROM OLD.blob_attempt
+            AND NOT (OLD.superseded_by IS NOT NULL AND NEW.superseded_by IS NULL))
+    ) THEN
+        RAISE EXCEPTION 'vestigo guard: %@v=% is %, so what it recorded and the bytes '
+            'it reads stay as they are', OLD.id, OLD.version, OLD.state
+            USING ERRCODE = 'triggered_action_exception';
+    END IF;
+    RETURN NEW;
+END
+$guard$;
+
+CREATE OR REPLACE FUNCTION vestigo_guard_held_version() RETURNS trigger
+LANGUAGE plpgsql SET search_path = {schema}, pg_temp AS $guard$
+BEGIN
+    IF EXISTS (SELECT 1 FROM retention_roots
+               WHERE artifact_id = OLD.id AND version = OLD.version) THEN
+        RAISE EXCEPTION 'vestigo guard: %@v=% is held by a retention root; '
+            'release it first', OLD.id, OLD.version
+            USING ERRCODE = 'triggered_action_exception';
+    END IF;
+    RETURN OLD;
+END
+$guard$;
+
+CREATE OR REPLACE FUNCTION vestigo_guard_truncate() RETURNS trigger
+LANGUAGE plpgsql SET search_path = {schema}, pg_temp AS $guard$
+BEGIN
+    RAISE EXCEPTION 'vestigo guard: % is not emptied in one go', TG_TABLE_NAME
+        USING ERRCODE = 'triggered_action_exception';
+END
+$guard$;
+"""
+
+# (trigger and its function, table or None for every ledger table, event, ROW or
+# STATEMENT). Made only where missing.
+_GUARD_TRIGGERS: tuple[tuple[str, str | None, str, str], ...] = (
+    ("vestigo_guard_finished_version", "artifact_versions", "UPDATE", "ROW"),
+    ("vestigo_guard_held_version", "artifact_versions", "DELETE", "ROW"),
+    ("vestigo_guard_truncate", None, "TRUNCATE", "STATEMENT"),
+)
+
+
+def _quote_identifier(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
 
 
 _SCHEMA_SQL = """
@@ -7651,6 +7746,52 @@ class ArtifactStore:
             return cursor.rowcount
         finally:
             conn.close()
+
+    def install_guards(self) -> list[str]:
+        """Install Postgres triggers that refuse what no store call does; idempotent.
+
+        Once installed, even direct SQL cannot change what a ``ready`` or ``superseded``
+        version recorded (a digest, lineage or definition may be filled where empty) or
+        the bytes it reads, nor move it back to ``building`` or ``failed``; cannot delete
+        a version a retention root (a pin among them) holds; and cannot ``TRUNCATE`` a
+        ledger table. Every store
+        call keeps working: none does any of these. A role that owns the tables can
+        still drop the triggers, so the guard binds a role that does not.
+
+        Making a trigger locks its table, so the first install, and one after an upgrade
+        whose migration rebuilt a table, runs while no writer does; an install that finds
+        every trigger in place only replaces the functions. Only tables that exist are
+        guarded against ``TRUNCATE``: call it once the stores you use (builds, releases,
+        the graph) have opened. Returns the tables so guarded.
+
+        Raises:
+            ValueError: The store is not on Postgres.
+        """
+        if self._dialect.name != "postgres":
+            raise ValueError("guards are Postgres triggers; this store is on SQLite")
+        every = [name for name, _ in LEDGER_TABLES] + list(TRANSIENT_TABLES)
+        conn = self._get_connection()
+        try:
+            # One installer at a time: two would race on the same triggers.
+            self._dialect.begin_write(conn, "vestigo/guards")
+            schema = one(conn.execute("SELECT current_schema() AS name"))["name"]
+            conn.executescript(_GUARD_FUNCTIONS_SQL.format(schema=_quote_identifier(schema)))
+            guarded = [table for table in every if self._dialect.schema_exists(conn, table)]
+            for trigger, only, event, level in _GUARD_TRIGGERS:
+                for table in [only] if only is not None else guarded:
+                    if not conn.execute(
+                        "SELECT 1 FROM pg_catalog.pg_trigger "
+                        "WHERE tgrelid = to_regclass(?) AND tgname = ?",
+                        (f"{_quote_identifier(schema)}.{table}", trigger),
+                    ).fetchone():
+                        conn.executescript(
+                            f"CREATE TRIGGER {trigger} BEFORE {event} ON {table} "
+                            f"FOR EACH {level} EXECUTE FUNCTION {trigger}()"
+                        )
+            conn.commit()
+        finally:
+            conn.close()
+        return guarded
 
     def verify_artifacts(self, tenant: str | None = None) -> list[VerifyFinding]:
         """Check every ready or superseded artifact's blob against its metadata.

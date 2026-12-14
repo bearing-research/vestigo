@@ -20,6 +20,17 @@ All notable changes to vestigo are recorded here. The format follows
   role cannot use it. Blob keys do not include it: two ledgers in one database each need
   their own artifact directory or blob prefix. `vestigo.torch`'s `Ledger` and
   `LedgerConfig` take `schema=` beside `dsn=`. (#152)
+- `ArtifactStore.install_guards()` puts triggers on a Postgres ledger that refuse, for
+  any role and plain SQL alike, a change to anything a `ready` or `superseded` version
+  recorded (identity, tenant, provenance hash, transform spec, principal, schema, row
+  count, size, creation time, digest, lineage, definition, release, computation key;
+  a digest, lineage or definition may still be filled in where empty) or to the bytes it
+  reads other than as the store moves them, a move back to `building` or `failed` or a
+  pointer made current, deleting a version a retention root holds, and `TRUNCATE` on
+  any ledger table that exists. Every store call passes them. A refusal is SQLSTATE
+  `09000`; on SQLite the call raises `ValueError`. An install that finds every trigger
+  in place takes no table lock, so it can run again after an upgrade whose migration
+  rebuilt a table. (#153)
 
 ## 0.10.0 - 2026-12-09
 

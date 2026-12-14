@@ -370,6 +370,34 @@ take. `release(...)` drops a root. A version that needs others beside its inputs
 (the files of a folder, a manifest's parts) declares them with `requires=` on
 `create_artifact`, and a kept version keeps them.
 
+## Guards on Postgres
+
+The store never rewrites a finished version, and its deletes spare what a root holds.
+On Postgres, `store.install_guards()` makes the database refuse those for anyone, plain
+SQL included: changing anything a `ready` or `superseded` version recorded (its id,
+version, tenant, provenance hash, transform spec, principal, schema, row count, size,
+creation time, digest, lineage, definition, release and computation key) or the bytes
+it reads, moving it back to `building` or `failed`, or making a pointer current;
+deleting a version a retention root holds (release the root first); and `TRUNCATE` on
+any ledger table. What the store itself does still passes: a digest, lineage or
+definition still empty on an older row may be filled in, as `content_digest`, an import
+and `set_definitions` do; its last use moves, and it moves between `ready` and
+`superseded`; it may come to read equal bytes another version stores; and a pointer
+whose canonical is deleted gets its own copy. A refusal raises SQLSTATE `09000`
+(`psycopg.errors.TriggeredActionException`).
+
+A version another one requires is not held by that alone: `delete_artifact` may take it
+(an explicit delete beats requirements), so the guard does too. Pin it to keep it.
+
+Install them as a role that owns the tables, after the stores you use (builds,
+releases, the graph) have made theirs: only tables that exist are guarded against
+`TRUNCATE`. Making a trigger locks its table, so install while no writer runs. Install
+again after an upgrade, since a migration that rebuilds a table drops its triggers; an
+install that finds every trigger in place only replaces the functions, which waits for
+no writer. A migration that rewrites what a finished version recorded would be refused
+too; its release notes say to drop the triggers first. The owner can still drop them:
+the guard binds an application role that does not own the tables.
+
 ## Where to go next
 
 - The module list and every export: the [API reference](api.md).
