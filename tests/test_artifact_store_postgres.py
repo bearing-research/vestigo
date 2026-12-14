@@ -89,6 +89,75 @@ class TestSchemaInitialization:
             reopened.close()
 
 
+_SCHEMAS = ("ledger_a", "Ledger_B")
+
+
+@pytest.fixture
+def schemas(postgres_dsn):
+    """Two empty schemas, the second's name mixed-case, and no ledger in ``public``."""
+    with psycopg.connect(postgres_dsn, autocommit=True) as conn:
+        conn.execute(f"DROP TABLE IF EXISTS {_EVERY_TABLE} CASCADE")
+        for schema in _SCHEMAS:
+            conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+            conn.execute(f'CREATE SCHEMA "{schema}"')
+    yield _SCHEMAS
+    with psycopg.connect(postgres_dsn, autocommit=True) as conn:
+        for schema in _SCHEMAS:
+            conn.execute(f'DROP SCHEMA "{schema}" CASCADE')
+
+
+def _tables_in(dsn: str, schema: str) -> set[str]:
+    with psycopg.connect(dsn) as conn:
+        rows = conn.execute(
+            "SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname = %s", (schema,)
+        ).fetchall()
+    return {row[0] for row in rows}
+
+
+class TestASchemaOfItsOwn:
+    def test_every_ledger_table_goes_in_the_schema(self, postgres_dsn, schemas, tmp_path):
+        dialect = PostgresDialect(postgres_dsn, schema=schemas[0])
+        store = ArtifactStore(tmp_path / "artifacts", dialect=dialect)
+        builds = BuildStore(store.db_path, dialect=dialect)
+        try:
+            version = store.create_artifact("a1", "prov-1", _spec())
+            store.write_blob("a1", version, b"bytes")
+            store.finalize_artifact("a1", version, "{}", row_count=0, byte_size=5)
+        finally:
+            builds.close()
+            store.close()
+            dialect.close()
+
+        every = {name for name, _ in LEDGER_TABLES} | set(TRANSIENT_TABLES)
+        assert every <= _tables_in(postgres_dsn, schemas[0])
+        assert not every & _tables_in(postgres_dsn, "public")
+
+    def test_two_schemas_hold_two_ledgers(self, postgres_dsn, schemas, tmp_path):
+        opened = []
+        for schema in schemas:
+            dialect = PostgresDialect(postgres_dsn, schema=schema)
+            store = ArtifactStore(tmp_path / schema, dialect=dialect)
+            opened.append((store, dialect))
+            version = store.create_artifact("same-id", f"prov-{schema}", _spec())
+            store.write_blob("same-id", version, schema.encode())
+            store.finalize_artifact("same-id", version, "{}", row_count=0, byte_size=8)
+        try:
+            for schema, (store, _) in zip(schemas, opened, strict=True):
+                latest = store.get_latest_version("same-id")
+                assert latest is not None and latest.version == 1
+                assert latest.provenance_hash == f"prov-{schema}"
+                assert store.read_blob("same-id", 1) == schema.encode()
+        finally:
+            for store, dialect in opened:
+                store.close()
+                dialect.close()
+
+    @pytest.mark.parametrize("schema", ["", "1st", "two words", 'quo"te', "a-b", "x" * 64])
+    def test_a_name_options_could_not_carry_is_refused(self, schema):
+        with pytest.raises(ValueError, match="schema must be"):
+            PostgresDialect("postgresql:///x", schema=schema)
+
+
 class TestRoundTrip:
     def test_create_finalize_and_find_by_provenance(self, store):
         version = store.create_artifact("a1", "prov-1", _spec())

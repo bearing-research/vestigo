@@ -5,6 +5,13 @@ All notable changes to vestigo are recorded here. The format follows
 
 ## Unreleased
 
+### Added
+
+- `PostgresDialect(dsn, schema=...)` puts the ledger's tables in that schema, which must
+  exist: every connection's `search_path` is the schema alone. The DSN's own `options`
+  could not do it, since vestigo replaces them with its lock timeout. A name of letters,
+  digits and underscores, case kept; anything else raises `ValueError`.
+
 ## 0.10.0 - 2026-12-09
 
 ### Added
