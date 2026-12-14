@@ -12,7 +12,7 @@ All notable changes to vestigo are recorded here. The format follows
   could not do it, since vestigo replaces them with its lock timeout. A name of letters,
   digits and underscores, case kept; anything else raises `ValueError`, and so does the
   first connection when the schema does not exist. Blob keys do not include it: two
-  ledgers in one database each need their own artifact directory or blob prefix.
+  ledgers in one database each need their own artifact directory or blob prefix. (#152)
 
 ## 0.10.0 - 2026-12-09
 
