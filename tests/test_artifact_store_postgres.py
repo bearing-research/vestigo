@@ -26,7 +26,7 @@ from vestigo.graph import Edge, NodeSpec, Traversal
 from vestigo.operations import AuditEvent, InsertAuditEvent
 from vestigo.provenance import TransformSpec
 from vestigo.releases import ReleaseStore
-from vestigo.sql_backend import SERVER_THREAD_LIMIT, PostgresDialect, advisory_lock_id
+from vestigo.sql_backend import SERVER_THREAD_LIMIT, PostgresDialect, advisory_lock_id, one
 from vestigo.store import (
     _LATEST_SCHEMA_VERSION,
     _SWEEP_KEY,
@@ -106,6 +106,11 @@ def schemas(postgres_dsn):
             conn.execute(f'DROP SCHEMA "{schema}" CASCADE')
 
 
+def _direct_sql(dsn: str, sql: str) -> None:
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute(sql)
+
+
 def _tables_in(dsn: str, schema: str) -> set[str]:
     with psycopg.connect(dsn) as conn:
         rows = conn.execute(
@@ -161,7 +166,47 @@ class TestASchemaOfItsOwn:
         finally:
             dialect.close()
 
-    @pytest.mark.parametrize("schema", ["", "1st", "two words", 'quo"te', "a-b", "x" * 64])
+    def test_a_schema_the_role_cannot_use_is_named_as_such(self, postgres_dsn, schemas):
+        role = f"no_usage_{secrets.token_hex(4)}"
+        _direct_sql(postgres_dsn, f"CREATE ROLE {role} LOGIN PASSWORD 'pw'")
+        dialect = PostgresDialect(
+            psycopg.conninfo.make_conninfo(postgres_dsn, user=role, password="pw"),
+            schema=schemas[0],
+        )
+        try:
+            with pytest.raises(ValueError, match="exists, but this role cannot use it"):
+                dialect.connect()
+        finally:
+            dialect.close()
+            _direct_sql(postgres_dsn, f"DROP ROLE {role}")
+
+    def test_a_check_that_could_not_run_publishes_no_pool(self, postgres_dsn, schemas, monkeypatch):
+        # A pool published before its check would hand out unchecked connections from
+        # then on, here as on a server briefly down at the first connect.
+        dialect = PostgresDialect(postgres_dsn, schema=schemas[0])
+        checked = dialect._require_schema
+
+        def unreachable(pool):
+            raise psycopg.OperationalError("server closed the connection")
+
+        try:
+            monkeypatch.setattr(dialect, "_require_schema", unreachable)
+            with pytest.raises(psycopg.OperationalError):
+                dialect.connect()
+            assert dialect._pool is None
+
+            monkeypatch.setattr(dialect, "_require_schema", checked)
+            conn = dialect.connect()
+            try:
+                assert one(conn.execute("SELECT current_schema() AS s"))["s"] == schemas[0]
+            finally:
+                conn.close()
+        finally:
+            dialect.close()
+
+    @pytest.mark.parametrize(
+        "schema", ["", "1st", "two words", 'quo"te', "a-b", "x" * 64, "pg_catalog", "PG_temp"]
+    )
     def test_a_name_options_could_not_carry_is_refused(self, schema):
         with pytest.raises(ValueError, match="schema must be"):
             PostgresDialect("postgresql:///x", schema=schema)

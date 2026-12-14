@@ -796,10 +796,12 @@ class PostgresDialect:
         self, dsn: str, *, max_size: int = _POOL_MAX_SIZE, schema: str | None = None
     ) -> None:
         # Nothing libpq's options would split (whitespace) or the quoting would end.
-        if schema is not None and not _SCHEMA_NAME.fullmatch(schema):
+        if schema is not None and (
+            not _SCHEMA_NAME.fullmatch(schema) or schema.lower().startswith("pg_")
+        ):
             raise ValueError(
-                f"schema must be letters, digits and underscores, not starting with a digit, "
-                f"at most 63 characters: {schema!r}"
+                f"schema must be letters, digits and underscores, not starting with a digit "
+                f"or pg_ (Postgres's own), at most 63 characters: {schema!r}"
             )
         self.dsn = dsn
         self.max_size = max_size
@@ -829,7 +831,7 @@ class PostgresDialect:
                     # ``garbage_collect``.
                     # ``check`` costs an empty round trip per checkout; without it every
                     # connection idle across a server restart fails once in a store call.
-                    self._pool = ConnectionPool(
+                    pool = ConnectionPool(
                         self.dsn,
                         min_size=_POOL_MIN_SIZE,
                         max_size=self.max_size,
@@ -842,21 +844,40 @@ class PostgresDialect:
                         },
                         open=True,
                     )
-                    if self.schema is not None:
-                        self._require_schema()
+                    # Published only once checked: another thread would otherwise take
+                    # connections searching a schema that is not there.
+                    try:
+                        if self.schema is not None:
+                            self._require_schema(pool)
+                    except BaseException:
+                        pool.close()
+                        raise
+                    self._pool = pool
         return self._pool
 
-    def _require_schema(self) -> None:
-        """Refuse a ``schema`` that does not exist, before DDL fails with no name in it."""
-        with self._pool.connection() as raw:
-            row = raw.execute("SELECT current_schema() AS name").fetchone()
-        if row["name"] is None:
-            self._pool.close()
-            self._pool = None
+    def _require_schema(self, pool: Any) -> None:
+        """Refuse a ``schema`` this role cannot use, before DDL fails with no name in it.
+
+        Postgres leaves a schema the role has no ``USAGE`` on out of the search path, as
+        it does one that is not there, so the catalog says which.
+        """
+        with pool.connection() as raw:
+            row = raw.execute(
+                "SELECT current_schema() AS name, EXISTS (SELECT 1 FROM pg_catalog.pg_namespace "
+                "WHERE nspname = %s) AS present",
+                (self.schema,),
+            ).fetchone()
+        if row["name"] is not None:
+            return
+        if row["present"]:
             raise ValueError(
-                f"schema {self.schema!r} does not exist; create it first "
-                f'(CREATE SCHEMA "{self.schema}"), quoted to keep its case'
+                f"schema {self.schema!r} exists, but this role cannot use it: "
+                f'GRANT USAGE, CREATE ON SCHEMA "{self.schema}"'
             )
+        raise ValueError(
+            f"schema {self.schema!r} does not exist; create it first "
+            f'(CREATE SCHEMA "{self.schema}"), quoted to keep its case'
+        )
 
     def _options(self) -> str:
         """The server settings every connection starts with; they replace the DSN's own."""
