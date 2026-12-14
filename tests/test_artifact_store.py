@@ -525,6 +525,19 @@ class TestBlobIO:
 
         assert backend_store.read_blob("gone", version, verify=True) is None
 
+    def test_a_verified_read_refuses_a_version_still_building(self, backend_store):
+        version = backend_store.create_artifact("building", "prov-building")
+        backend_store.write_blob("building", version, _ipc_bytes(1))
+
+        with pytest.raises(BlobNotVerified, match="is building"):
+            backend_store.read_blob("building", version, verify=True)
+
+    def test_a_verified_read_of_a_version_with_no_row_is_none(self, backend_store):
+        # Bytes a failed delete left behind belong to no version.
+        backend_store.blob_store.write_blob("orphan", 1, _ipc_bytes(1))
+
+        assert backend_store.read_blob("orphan", 1, verify=True) is None
+
     def test_an_attempt_is_not_read_verified(self, backend_store):
         version = backend_store.create_artifact("built", "prov-built")
         backend_store.write_blob("built", version, _ipc_bytes(1), attempt=_WINNER)
