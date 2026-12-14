@@ -62,6 +62,15 @@ class ArtifactNotFoundError(ValueError):
     """
 
 
+class BlobNotVerified(RuntimeError):
+    """A version's bytes, read with ``verify=True``, do not hash to its recorded digest.
+
+    Also raised when the version records no digest to check against (a row from before
+    the column), and for a version not ``ready`` or ``superseded``, whose bytes may still
+    change: in each, nothing was checked.
+    """
+
+
 class ArtifactImportConflict(ValueError):
     """An artifact arriving from elsewhere claims an id another one holds.
 
@@ -4538,16 +4547,79 @@ class ArtifactStore:
         attempt: str | None = None,
         *,
         note_use: bool = True,
+        verify: bool = False,
     ) -> bytes | None:
         """Read a version's Arrow IPC bytes (or ``attempt``'s), or None if not found.
 
         ``note_use=False`` for a read that is housekeeping, not a use retention should see.
+        ``verify=True`` hashes the bytes and raises :class:`BlobNotVerified` unless they
+        match the version's recorded ``content_sha256``; a version that records none, or
+        is not ready or superseded, raises too, and one with no row reads as None. An
+        attempt's bytes have no digest of their own, so ``attempt`` and ``verify`` do
+        not go together.
         """
-        # Reading a version's bytes is a use; reading one build attempt's
-        # bytes (finalize checking what it wrote) is not.
-        return self.blob_store.read_blob(
-            *self._blob_key(artifact_id, version, attempt, note_use=note_use and attempt is None)
-        )
+        if verify and attempt is not None:
+            raise ValueError("verify checks a version's bytes, not a build attempt's")
+        recorded = None
+        if verify:
+            found = self._verified_key(artifact_id, version, note_use=note_use)
+            if found is None:
+                return None
+            key, recorded = found
+        else:
+            # Reading a version's bytes is a use; reading one build attempt's
+            # bytes (finalize checking what it wrote) is not.
+            key = self._blob_key(
+                artifact_id, version, attempt, note_use=note_use and attempt is None
+            )
+        data = self.blob_store.read_blob(*key)
+        if verify and data is not None:
+            if not recorded:
+                raise BlobNotVerified(f"{artifact_id}@v={version} records no digest to verify")
+            actual = hashlib.sha256(data).hexdigest()
+            if actual != recorded:
+                raise BlobNotVerified(
+                    f"{artifact_id}@v={version} records digest {recorded[:12]}…, "
+                    f"but its bytes hash to {actual[:12]}…"
+                )
+        return data
+
+    def _verified_key(
+        self, artifact_id: str, version: int, *, note_use: bool
+    ) -> tuple[tuple[str, int], str | None] | None:
+        """The key a verified read reads and the digest to check it against, on one
+        connection; ``None`` for a version with no row.
+
+        Raises :class:`BlobNotVerified` for a version not ready or superseded: a building
+        one may be finalized between its digest and its bytes. A pointer made while its
+        canonical had no digest checks against the canonical's, once that has one.
+        """
+        conn = self._get_connection()
+        try:
+            row = conn.execute(
+                "SELECT state, content_sha256, superseded_by FROM artifact_versions "
+                "WHERE id = ? AND version = ?",
+                (artifact_id, version),
+            ).fetchone()
+            if row is None:
+                return None
+            if row["state"] not in ("ready", "superseded"):
+                raise BlobNotVerified(f"{artifact_id}@v={version} is {row['state']}")
+            recorded = row["content_sha256"]
+            if not recorded and row["superseded_by"]:
+                canonical = conn.execute(
+                    "SELECT content_sha256 FROM artifact_versions WHERE id = ? AND version = ?",
+                    _split_ref(row["superseded_by"]),
+                ).fetchone()
+                recorded = canonical["content_sha256"] if canonical is not None else None
+            key, uses = self._resolve_blob_key(conn, artifact_id, version)
+            # Last: on SQLite a note turns the busy handler off for whatever follows.
+            if note_use:
+                for use in uses:
+                    self._note_use(conn, *use)
+        finally:
+            conn.close()
+        return key, recorded
 
     def open_blob_reader(self, artifact_id: str, version: int, attempt: str | None = None):
         """Open a streaming reader (context manager) for a blob, or ``None`` if there is none."""

@@ -56,6 +56,14 @@ store = ArtifactStore(
 )
 ```
 
+To keep the ledger's tables apart from a database's other tables, create a schema for
+them and pass it: `PostgresDialect(dsn, schema="ledger")`. Every connection then searches
+that schema alone, in place of the DSN's own `options`, which vestigo replaces with its
+lock timeout. A schema that does not exist is refused on the first connection. Only the
+tables move: two ledgers in one database each need their own artifact directory or blob
+prefix, since blob keys are `id@v=N`. They also share advisory lock keys, so a writer in
+one may wait for a writer in the other although their rows are apart.
+
 `GCSBlobStore` and `AzureBlobStore` take the same arguments. A `BlobSettings` field
 left unset falls back to the provider's ambient credentials.
 
@@ -131,7 +139,11 @@ if hit is None:
 `schema_json`, `row_count` and `byte_size` describe the bytes. vestigo stores them and
 does not parse the bytes. `register_validator(content_type, validate)` teaches
 `verify_artifacts` to check one format. Without a validator, a blob is checked against
-its digest only.
+its digest only. One read can check its own bytes: `read_blob(id, version, verify=True)`
+hashes them and raises `BlobNotVerified` unless they match the version's recorded
+`content_sha256`, or when it records none (a row from before the column) or is neither
+`ready` nor `superseded`. Missing bytes, and a version with no row, read as `None`, as
+they do unverified.
 
 ## Names, aliases and tags
 

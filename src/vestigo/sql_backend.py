@@ -29,6 +29,8 @@ from weakref import WeakSet, finalize
 
 # Mirrors SQLite's busy timeout: a contended writer gives up, not blocks forever.
 _LOCK_TIMEOUT_MS = 30_000
+# What a schema= may be: an identifier Postgres takes quoted as it is (NAMEDATALEN 64).
+_SCHEMA_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,62}")
 # Open SQLite connections a dialect keeps between calls. A thread's calls nest two or three
 # deep, and each idle connection holds file descriptors, so the bound is small.
 _SQLITE_IDLE_CONNECTIONS = 8
@@ -778,13 +780,32 @@ def _refuse_nesting(lease: _Lease) -> None:
 
 
 class PostgresDialect:
-    """Postgres backing for the artifact store (requires the ``postgres`` extra)."""
+    """Postgres backing for the artifact store (requires the ``postgres`` extra).
+
+    ``schema`` puts the ledger's tables in that schema, which must exist, rather than
+    wherever the connection's ``search_path`` points: every connection searches it alone.
+    A name of letters, digits and underscores, case kept. Only the tables move: stores
+    in two schemas need their own artifact directory or blob prefix, since blob keys are
+    ``id@v=N``. Advisory locks are per database, so they also share lock keys, which keeps
+    the keys one store's processes take the same whether they name ``public`` or not.
+    """
 
     name = "postgres"
 
-    def __init__(self, dsn: str, *, max_size: int = _POOL_MAX_SIZE) -> None:
+    def __init__(
+        self, dsn: str, *, max_size: int = _POOL_MAX_SIZE, schema: str | None = None
+    ) -> None:
+        # Nothing libpq's options would split (whitespace) or the quoting would end.
+        if schema is not None and (
+            not _SCHEMA_NAME.fullmatch(schema) or schema.lower().startswith("pg_")
+        ):
+            raise ValueError(
+                f"schema must be letters, digits and underscores, not starting with a digit "
+                f"or pg_ (Postgres's own), at most 63 characters: {schema!r}"
+            )
         self.dsn = dsn
         self.max_size = max_size
+        self.schema = schema
         self._pool: Any = None
         self._pool_lock = threading.Lock()
         self._closed = False
@@ -810,7 +831,7 @@ class PostgresDialect:
                     # ``garbage_collect``.
                     # ``check`` costs an empty round trip per checkout; without it every
                     # connection idle across a server restart fails once in a store call.
-                    self._pool = ConnectionPool(
+                    pool = ConnectionPool(
                         self.dsn,
                         min_size=_POOL_MIN_SIZE,
                         max_size=self.max_size,
@@ -819,11 +840,52 @@ class PostgresDialect:
                         kwargs={
                             "row_factory": _row_factory,
                             "connect_timeout": _CONNECT_TIMEOUT_SECONDS,
-                            "options": f"-c lock_timeout={_LOCK_TIMEOUT_MS}",
+                            "options": self._options(),
                         },
                         open=True,
                     )
+                    # Published only once checked: another thread would otherwise take
+                    # connections searching a schema that is not there.
+                    try:
+                        if self.schema is not None:
+                            self._require_schema(pool)
+                    except BaseException:
+                        pool.close()
+                        raise
+                    self._pool = pool
         return self._pool
+
+    def _require_schema(self, pool: Any) -> None:
+        """Refuse a ``schema`` this role cannot use, before DDL fails with no name in it.
+
+        Postgres leaves a schema the role has no ``USAGE`` on out of the search path, as
+        it does one that is not there, so the catalog says which.
+        """
+        with pool.connection() as raw:
+            row = raw.execute(
+                "SELECT current_schema() AS name, EXISTS (SELECT 1 FROM pg_catalog.pg_namespace "
+                "WHERE nspname = %s) AS present",
+                (self.schema,),
+            ).fetchone()
+        if row["name"] is not None:
+            return
+        if row["present"]:
+            raise ValueError(
+                f"schema {self.schema!r} exists, but this role cannot use it: "
+                f'GRANT USAGE, CREATE ON SCHEMA "{self.schema}"'
+            )
+        raise ValueError(
+            f"schema {self.schema!r} does not exist; create it first "
+            f'(CREATE SCHEMA "{self.schema}"), quoted to keep its case'
+        )
+
+    def _options(self) -> str:
+        """The server settings every connection starts with; they replace the DSN's own."""
+        options = f"-c lock_timeout={_LOCK_TIMEOUT_MS}"
+        if self.schema is not None:
+            # Quoted, so the name keeps its case.
+            options += f' -c search_path="{self.schema}"'
+        return options
 
     def connect(self) -> StoreConnection:
         """Take a pooled connection, re-entrantly per thread.

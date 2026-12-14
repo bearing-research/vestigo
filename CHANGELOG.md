@@ -7,6 +7,19 @@ All notable changes to vestigo are recorded here. The format follows
 
 ### Added
 
+- `ArtifactStore.read_blob(..., verify=True)` hashes the bytes it read and raises the
+  new `BlobNotVerified` unless they match the version's recorded `content_sha256`,
+  through a pointer or shared bytes alike, or when the version records no digest or is
+  not ready or superseded. Missing bytes, and a version with no row, read as `None`; a
+  build attempt's bytes cannot be read verified. (#151)
+- `PostgresDialect(dsn, schema=...)` puts the ledger's tables in that schema, which must
+  exist: every connection's `search_path` is the schema alone. The DSN's own `options`
+  could not do it, since vestigo replaces them with its lock timeout. A name of letters,
+  digits and underscores, case kept, not starting with `pg_`; anything else raises
+  `ValueError`, and so does the first connection when the schema does not exist or the
+  role cannot use it. Blob keys do not include it: two ledgers in one database each need
+  their own artifact directory or blob prefix. `vestigo.torch`'s `Ledger` and
+  `LedgerConfig` take `schema=` beside `dsn=`. (#152)
 - `ArtifactStore.install_guards()` puts triggers on a Postgres ledger that refuse, for
   any role and plain SQL alike, a change to anything a `ready` or `superseded` version
   recorded (identity, tenant, provenance hash, transform spec, principal, schema, row

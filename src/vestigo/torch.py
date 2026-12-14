@@ -913,7 +913,8 @@ _BACKENDS: dict[str, _ObjectStoreClass] = {
 class LedgerConfig:
     """A picklable description of a ledger, which every rank and writer opens itself.
 
-    Metadata is SQLite under *artifact_dir* unless *dsn* names a Postgres database;
+    Metadata is SQLite under *artifact_dir* unless *dsn* names a Postgres database
+    (its tables in *schema* when one is given, as :class:`PostgresDialect` takes it);
     bytes are local under it unless *blobs* names an object store. Ranks on more than
     one machine need both. *signing_key* and *verify_key* are raw Ed25519 keys (32
     bytes each); see :class:`Ledger`.
@@ -921,6 +922,7 @@ class LedgerConfig:
 
     artifact_dir: Path
     dsn: str | None = None
+    schema: str | None = None
     blobs: RemoteBlobs | None = None
     lease_seconds: float = 60.0
     writable_seconds: float = 7 * 86400.0
@@ -932,6 +934,7 @@ class LedgerConfig:
         ledger = Ledger(
             self.artifact_dir,
             dsn=self.dsn,
+            schema=self.schema,
             blobs=self.blobs,
             lease_seconds=self.lease_seconds,
             writable_seconds=self.writable_seconds,
@@ -1037,8 +1040,8 @@ class Ledger:
     writer too. Give it to the training job, never to readers.
 
     Raises:
-        ValueError: a key is not a raw Ed25519 key, or *verify_key* is not
-            *signing_key*'s public half.
+        ValueError: a key is not a raw Ed25519 key, *verify_key* is not
+            *signing_key*'s public half, or *schema* is given without *dsn*.
     """
 
     def __init__(
@@ -1046,12 +1049,15 @@ class Ledger:
         artifact_dir: Path | str,
         *,
         dsn: str | None = None,
+        schema: str | None = None,
         blobs: RemoteBlobs | None = None,
         lease_seconds: float = 60.0,
         writable_seconds: float = 7 * 86400.0,
         signing_key: bytes | None = None,
         verify_key: bytes | None = None,
     ) -> None:
+        if schema is not None and dsn is None:
+            raise ValueError("a schema is Postgres's: pass dsn with it")
         if signing_key is not None:
             own = (
                 _ed25519()
@@ -1067,6 +1073,7 @@ class Ledger:
         self.config = LedgerConfig(
             Path(artifact_dir),
             dsn=dsn,
+            schema=schema,
             blobs=blobs,
             lease_seconds=lease_seconds,
             writable_seconds=writable_seconds,
@@ -1076,7 +1083,7 @@ class Ledger:
         self.store = ArtifactStore(
             self.config.artifact_dir,
             blob_store=blobs.open() if blobs is not None else None,
-            dialect=PostgresDialect(dsn) if dsn is not None else None,
+            dialect=PostgresDialect(dsn, schema=schema) if dsn is not None else None,
         )
         self.builds = BuildStore(self.store.db_path, dialect=self.store.dialect)
         self.releases = ReleaseStore(self.store, self.builds)

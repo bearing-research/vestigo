@@ -736,6 +736,8 @@ ledger = Ledger(
 )
 ```
 
+`schema="ledger"` beside `dsn` keeps the ledger's tables in that existing schema, as
+`PostgresDialect(dsn, schema=...)` does.
 `RemoteBlobs` takes `"s3"`, `"gcs"` or `"azure"` (on Azure, `bucket` is the container), and
 `BlobSettings` fields left unset fall back to the provider's ambient credentials.
 Each backend needs its extra: `vestigo[torch,postgres,s3]`, or `gcs` or `azure` in
