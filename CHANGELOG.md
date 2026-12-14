@@ -15,7 +15,7 @@ All notable changes to vestigo are recorded here. The format follows
   version a retention root holds, and `TRUNCATE` on any ledger table that exists. Every
   store call passes them. A refusal is SQLSTATE `09000`; on SQLite the call raises
   `ValueError`. An install that finds every trigger in place takes no table lock, so it
-  can run again after an upgrade whose migration rebuilt a table.
+  can run again after an upgrade whose migration rebuilt a table. (#153)
 
 ## 0.10.0 - 2026-12-09
 
