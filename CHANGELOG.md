@@ -8,14 +8,16 @@ All notable changes to vestigo are recorded here. The format follows
 ### Added
 
 - `ArtifactStore.install_guards()` puts triggers on a Postgres ledger that refuse, for
-  any role and plain SQL alike, a change to a `ready` or `superseded` version's id,
-  version, tenant, provenance hash, transform spec, principal, recorded `content_sha256`
-  or `input_versions` (either may still be filled in where empty), or the bytes it reads
-  other than as the store moves them, a move back to `building` or `failed`, deleting a
-  version a retention root holds, and `TRUNCATE` on any ledger table that exists. Every
-  store call passes them. A refusal is SQLSTATE `09000`; on SQLite the call raises
-  `ValueError`. An install that finds every trigger in place takes no table lock, so it
-  can run again after an upgrade whose migration rebuilt a table. (#153)
+  any role and plain SQL alike, a change to anything a `ready` or `superseded` version
+  recorded (identity, tenant, provenance hash, transform spec, principal, schema, row
+  count, size, creation time, digest, lineage, definition, release, computation key;
+  a digest, lineage or definition may still be filled in where empty) or to the bytes it
+  reads other than as the store moves them, a move back to `building` or `failed` or a
+  pointer made current, deleting a version a retention root holds, and `TRUNCATE` on
+  any ledger table that exists. Every store call passes them. A refusal is SQLSTATE
+  `09000`; on SQLite the call raises `ValueError`. An install that finds every trigger
+  in place takes no table lock, so it can run again after an upgrade whose migration
+  rebuilt a table. (#153)
 
 ## 0.10.0 - 2026-12-09
 

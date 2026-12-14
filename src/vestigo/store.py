@@ -1470,40 +1470,49 @@ def _newer_schema_error(current: int) -> StoreSchemaMismatch:
 # searches the ledger's schema alone ({schema}, then pg_temp last), so a role's own
 # schema or a temporary table cannot stand in for retention_roots. Where a finished
 # version reads its bytes may move only as the store moves it: a share fills blob_of
-# once, with a key that holds these bytes, and a pointer whose canonical goes clears
-# superseded_by for a copy of its own (blob_attempt). Its content_sha256 and
-# input_versions may be filled where empty, as content_digest and an import do.
+# once, with a key holding the bytes it recorded, and a pointer whose canonical goes
+# clears superseded_by for a copy of its own (blob_attempt). Its content_sha256,
+# input_versions and definition_id may be filled where empty, as content_digest, an
+# import and set_definitions do; last_used_at and ready or superseded move freely.
 _GUARD_FUNCTIONS_SQL = """
 CREATE OR REPLACE FUNCTION vestigo_guard_finished_version() RETURNS trigger
 LANGUAGE plpgsql SET search_path = {schema}, pg_temp AS $guard$
 BEGIN
     IF OLD.state IN ('ready', 'superseded') AND (
         NEW.state NOT IN ('ready', 'superseded')
-        OR NEW.id IS DISTINCT FROM OLD.id
-        OR NEW.version IS DISTINCT FROM OLD.version
-        OR NEW.tenant IS DISTINCT FROM OLD.tenant
-        OR NEW.provenance_hash IS DISTINCT FROM OLD.provenance_hash
-        OR NEW.transform_spec IS DISTINCT FROM OLD.transform_spec
-        OR NEW.principal IS DISTINCT FROM OLD.principal
+        OR (NEW.state = 'ready' AND NEW.superseded_by IS NOT NULL)
+        OR (NEW.id, NEW.version, NEW.tenant, NEW.provenance_hash, NEW.transform_spec,
+            NEW.principal, NEW.schema_json, NEW.row_count, NEW.byte_size, NEW.created_at,
+            NEW.minted, NEW.release_id, NEW.computation_key)
+           IS DISTINCT FROM
+           (OLD.id, OLD.version, OLD.tenant, OLD.provenance_hash, OLD.transform_spec,
+            OLD.principal, OLD.schema_json, OLD.row_count, OLD.byte_size, OLD.created_at,
+            OLD.minted, OLD.release_id, OLD.computation_key)
         OR (COALESCE(OLD.content_sha256, '') <> ''
             AND NEW.content_sha256 IS DISTINCT FROM OLD.content_sha256)
         OR (COALESCE(OLD.input_versions, '') <> ''
             AND NEW.input_versions IS DISTINCT FROM OLD.input_versions)
+        OR (OLD.definition_id IS NOT NULL
+            AND NEW.definition_id IS DISTINCT FROM OLD.definition_id)
         OR (NEW.blob_of IS DISTINCT FROM OLD.blob_of AND (OLD.blob_of IS NOT NULL
+            OR COALESCE(OLD.content_sha256, '') = ''
             OR NOT EXISTS (
-                -- What _equal_bytes would share: a holder of its tenant, these bytes,
-                -- under a key no attempt writes.
+                -- What _equal_bytes would share: a holder of its tenant with the bytes
+                -- this version recorded, under a key no attempt writes.
                 SELECT 1 FROM artifact_versions av
-                WHERE av.content_sha256 = NEW.content_sha256
-                  AND av.byte_size = NEW.byte_size
-                  AND COALESCE(av.tenant, '') = COALESCE(NEW.tenant, '')
+                WHERE av.content_sha256 = OLD.content_sha256
+                  AND av.byte_size = OLD.byte_size
+                  AND COALESCE(av.tenant, '') = COALESCE(OLD.tenant, '')
                   AND av.state IN ('ready', 'superseded') AND av.minted = 0
                   AND av.superseded_by IS NULL
                   AND (av.blob_of IS NOT NULL OR av.blob_attempt IS NULL)
-                  AND NOT (av.id = NEW.id AND av.version = NEW.version)
+                  AND NOT (av.id = OLD.id AND av.version = OLD.version)
                   AND COALESCE(av.blob_of, av.id || '@v=' || av.version) = NEW.blob_of)))
         OR (NEW.superseded_by IS NOT NULL
             AND NEW.superseded_by IS DISTINCT FROM OLD.superseded_by)
+        -- A pointer's canonical going: the pointer takes a copy under an attempt key.
+        OR (OLD.superseded_by IS NOT NULL AND NEW.superseded_by IS NULL
+            AND NEW.blob_attempt IS NULL)
         OR (NEW.blob_attempt IS DISTINCT FROM OLD.blob_attempt
             AND NOT (OLD.superseded_by IS NOT NULL AND NEW.superseded_by IS NULL))
     ) THEN
@@ -7669,11 +7678,11 @@ class ArtifactStore:
     def install_guards(self) -> list[str]:
         """Install Postgres triggers that refuse what no store call does; idempotent.
 
-        Once installed, even direct SQL cannot change a ``ready`` or ``superseded``
-        version's id, version, tenant, provenance hash, transform spec, principal, a
-        recorded ``content_sha256`` or ``input_versions``, or the bytes it reads, nor move
-        it back to ``building`` or ``failed``; cannot delete a version a retention root
-        (a pin among them) holds; and cannot ``TRUNCATE`` a ledger table. Every store
+        Once installed, even direct SQL cannot change what a ``ready`` or ``superseded``
+        version recorded (a digest, lineage or definition may be filled where empty) or
+        the bytes it reads, nor move it back to ``building`` or ``failed``; cannot delete
+        a version a retention root (a pin among them) holds; and cannot ``TRUNCATE`` a
+        ledger table. Every store
         call keeps working: none does any of these. A role that owns the tables can
         still drop the triggers, so the guard binds a role that does not.
 

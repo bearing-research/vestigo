@@ -3072,11 +3072,13 @@ class TestEqualBytesOnPostgres:
 def guarded(store):
     """The store with every ledger table made, then guarded."""
     builds = BuildStore(store.db_path, dialect=store.dialect)
-    ReleaseStore(store, builds)
-    store.graph.put_batch([NodeSpec("test/node", b"payload")])
-    store.install_guards()
-    yield store
-    builds.close()
+    try:
+        ReleaseStore(store, builds)
+        store.graph.put_batch([NodeSpec("test/node", b"payload")])
+        store.install_guards()
+        yield store
+    finally:
+        builds.close()
 
 
 def _direct(dsn: str, sql: str, params: tuple = ()) -> None:
@@ -3100,6 +3102,13 @@ class TestGuardsRefuseRewritingTheTrail:
             'input_versions = \'{"x": "2"}\'',
             "state = 'building'",
             "state = 'failed'",
+            "schema_json = '{\"x\": 1}'",
+            "row_count = 99",
+            "byte_size = 99",
+            "created_at = 0",
+            "minted = 1",
+            "release_id = 'r'",
+            "computation_key = 'k'",
         ],
     )
     def test_a_finished_version_keeps_what_it_recorded(self, guarded, postgres_dsn, assignment):
@@ -3123,6 +3132,42 @@ class TestGuardsRefuseRewritingTheTrail:
 
         with pytest.raises(psycopg.errors.TriggeredActionException, match="bytes it reads"):
             _direct(postgres_dsn, f"UPDATE artifact_versions SET {assignment}")
+
+    def test_a_recorded_definition_stays_and_an_empty_one_may_be_filled(
+        self, guarded, postgres_dsn
+    ):
+        _ready(guarded, "v", "prov-v")
+
+        _direct(postgres_dsn, "UPDATE artifact_versions SET definition_id = 'node-1'")
+        with pytest.raises(psycopg.errors.TriggeredActionException):
+            _direct(postgres_dsn, "UPDATE artifact_versions SET definition_id = 'node-2'")
+
+    def test_a_pointer_does_not_become_current_or_lose_its_bytes(self, guarded, postgres_dsn):
+        _ready(guarded, "a", "prov-same")
+        _ready(guarded, "b", "prov-same")
+        where = "WHERE id = 'b'"
+
+        with pytest.raises(psycopg.errors.TriggeredActionException):
+            _direct(postgres_dsn, f"UPDATE artifact_versions SET state = 'ready' {where}")
+        # Cleared with no copy, it would read a key nobody wrote for it.
+        with pytest.raises(psycopg.errors.TriggeredActionException):
+            _direct(postgres_dsn, f"UPDATE artifact_versions SET superseded_by = NULL {where}")
+
+    def test_an_empty_digest_is_not_filled_with_anothers_bytes(self, guarded, postgres_dsn):
+        _ready(guarded, "x", "prov-x", data=b"theirs")
+        _ready(guarded, "v", "prov-v", data=b"mine!!")
+        holder = guarded.get_artifact("x", 1)
+        with psycopg.connect(postgres_dsn, autocommit=True) as conn:
+            # An older row: no digest yet (made so with triggers off for this session).
+            conn.execute("SET session_replication_role = replica")
+            conn.execute("UPDATE artifact_versions SET content_sha256 = NULL WHERE id = 'v'")
+        with pytest.raises(psycopg.errors.TriggeredActionException, match="bytes it reads"):
+            _direct(
+                postgres_dsn,
+                "UPDATE artifact_versions SET content_sha256 = %s, byte_size = %s, "
+                "blob_of = 'x@v=1' WHERE id = 'v'",
+                (holder.content_sha256, holder.byte_size),
+            )
 
     def test_a_superseded_version_keeps_it_too(self, guarded, postgres_dsn):
         _ready(guarded, "v", "prov-v")
