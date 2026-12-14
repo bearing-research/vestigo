@@ -134,23 +134,32 @@ class TestASchemaOfItsOwn:
 
     def test_two_schemas_hold_two_ledgers(self, postgres_dsn, schemas, tmp_path):
         opened = []
-        for schema in schemas:
-            dialect = PostgresDialect(postgres_dsn, schema=schema)
-            store = ArtifactStore(tmp_path / schema, dialect=dialect)
-            opened.append((store, dialect))
-            version = store.create_artifact("same-id", f"prov-{schema}", _spec())
-            store.write_blob("same-id", version, schema.encode())
-            store.finalize_artifact("same-id", version, "{}", row_count=0, byte_size=8)
         try:
-            for schema, (store, _) in zip(schemas, opened, strict=True):
+            for schema in schemas:
+                dialect = PostgresDialect(postgres_dsn, schema=schema)
+                opened.append(dialect)
+                store = ArtifactStore(tmp_path / schema, dialect=dialect)
+                opened.append(store)
+                version = store.create_artifact("same-id", f"prov-{schema}", _spec())
+                store.write_blob("same-id", version, schema.encode())
+                store.finalize_artifact("same-id", version, "{}", row_count=0, byte_size=8)
+            for schema, store in zip(schemas, opened[1::2], strict=True):
                 latest = store.get_latest_version("same-id")
                 assert latest is not None and latest.version == 1
                 assert latest.provenance_hash == f"prov-{schema}"
                 assert store.read_blob("same-id", 1) == schema.encode()
         finally:
-            for store, dialect in opened:
-                store.close()
-                dialect.close()
+            for closable in reversed(opened):
+                closable.close()
+
+    def test_a_schema_that_does_not_exist_is_refused_by_name(self, postgres_dsn, schemas):
+        # Unquoted DDL folds "Ledger_B" to ledger_b, which is not the schema named.
+        dialect = PostgresDialect(postgres_dsn, schema="ledger_b")
+        try:
+            with pytest.raises(ValueError, match="'ledger_b' does not exist"):
+                dialect.connect()
+        finally:
+            dialect.close()
 
     @pytest.mark.parametrize("schema", ["", "1st", "two words", 'quo"te', "a-b", "x" * 64])
     def test_a_name_options_could_not_carry_is_refused(self, schema):

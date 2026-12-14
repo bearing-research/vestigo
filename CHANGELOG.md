@@ -10,7 +10,9 @@ All notable changes to vestigo are recorded here. The format follows
 - `PostgresDialect(dsn, schema=...)` puts the ledger's tables in that schema, which must
   exist: every connection's `search_path` is the schema alone. The DSN's own `options`
   could not do it, since vestigo replaces them with its lock timeout. A name of letters,
-  digits and underscores, case kept; anything else raises `ValueError`.
+  digits and underscores, case kept; anything else raises `ValueError`, and so does the
+  first connection when the schema does not exist. Blob keys do not include it: two
+  ledgers in one database each need their own artifact directory or blob prefix.
 
 ## 0.10.0 - 2026-12-09
 

@@ -784,8 +784,10 @@ class PostgresDialect:
 
     ``schema`` puts the ledger's tables in that schema, which must exist, rather than
     wherever the connection's ``search_path`` points: every connection searches it alone.
-    A name of letters, digits and underscores, case kept. Advisory locks are per
-    database, so stores in two schemas of one database share their lock keys.
+    A name of letters, digits and underscores, case kept. Only the tables move: stores
+    in two schemas need their own artifact directory or blob prefix, since blob keys are
+    ``id@v=N``. Advisory locks are per database, so they also share lock keys, which keeps
+    the keys one store's processes take the same whether they name ``public`` or not.
     """
 
     name = "postgres"
@@ -840,7 +842,21 @@ class PostgresDialect:
                         },
                         open=True,
                     )
+                    if self.schema is not None:
+                        self._require_schema()
         return self._pool
+
+    def _require_schema(self) -> None:
+        """Refuse a ``schema`` that does not exist, before DDL fails with no name in it."""
+        with self._pool.connection() as raw:
+            row = raw.execute("SELECT current_schema() AS name").fetchone()
+        if row["name"] is None:
+            self._pool.close()
+            self._pool = None
+            raise ValueError(
+                f"schema {self.schema!r} does not exist; create it first "
+                f'(CREATE SCHEMA "{self.schema}"), quoted to keep its case'
+            )
 
     def _options(self) -> str:
         """The server settings every connection starts with; they replace the DSN's own."""
