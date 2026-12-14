@@ -26,7 +26,7 @@ from vestigo.graph import Edge, NodeSpec, Traversal
 from vestigo.operations import AuditEvent, InsertAuditEvent
 from vestigo.provenance import TransformSpec
 from vestigo.releases import ReleaseStore
-from vestigo.sql_backend import SERVER_THREAD_LIMIT, PostgresDialect, advisory_lock_id
+from vestigo.sql_backend import SERVER_THREAD_LIMIT, PostgresDialect, advisory_lock_id, one
 from vestigo.store import (
     _LATEST_SCHEMA_VERSION,
     _SWEEP_KEY,
@@ -87,6 +87,129 @@ class TestSchemaInitialization:
             assert reopened.get_latest_version("a1") is not None
         finally:
             reopened.close()
+
+
+_SCHEMAS = ("ledger_a", "Ledger_B")
+
+
+@pytest.fixture
+def schemas(postgres_dsn):
+    """Two empty schemas, the second's name mixed-case, and no ledger in ``public``."""
+    with psycopg.connect(postgres_dsn, autocommit=True) as conn:
+        conn.execute(f"DROP TABLE IF EXISTS {_EVERY_TABLE} CASCADE")
+        for schema in _SCHEMAS:
+            conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+            conn.execute(f'CREATE SCHEMA "{schema}"')
+    yield _SCHEMAS
+    with psycopg.connect(postgres_dsn, autocommit=True) as conn:
+        for schema in _SCHEMAS:
+            conn.execute(f'DROP SCHEMA "{schema}" CASCADE')
+
+
+def _direct_sql(dsn: str, sql: str) -> None:
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute(sql)
+
+
+def _tables_in(dsn: str, schema: str) -> set[str]:
+    with psycopg.connect(dsn) as conn:
+        rows = conn.execute(
+            "SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname = %s", (schema,)
+        ).fetchall()
+    return {row[0] for row in rows}
+
+
+class TestASchemaOfItsOwn:
+    def test_every_ledger_table_goes_in_the_schema(self, postgres_dsn, schemas, tmp_path):
+        dialect = PostgresDialect(postgres_dsn, schema=schemas[0])
+        store = ArtifactStore(tmp_path / "artifacts", dialect=dialect)
+        builds = BuildStore(store.db_path, dialect=dialect)
+        try:
+            version = store.create_artifact("a1", "prov-1", _spec())
+            store.write_blob("a1", version, b"bytes")
+            store.finalize_artifact("a1", version, "{}", row_count=0, byte_size=5)
+        finally:
+            builds.close()
+            store.close()
+            dialect.close()
+
+        every = {name for name, _ in LEDGER_TABLES} | set(TRANSIENT_TABLES)
+        assert every <= _tables_in(postgres_dsn, schemas[0])
+        assert not every & _tables_in(postgres_dsn, "public")
+
+    def test_two_schemas_hold_two_ledgers(self, postgres_dsn, schemas, tmp_path):
+        opened = []
+        try:
+            for schema in schemas:
+                dialect = PostgresDialect(postgres_dsn, schema=schema)
+                opened.append(dialect)
+                store = ArtifactStore(tmp_path / schema, dialect=dialect)
+                opened.append(store)
+                version = store.create_artifact("same-id", f"prov-{schema}", _spec())
+                store.write_blob("same-id", version, schema.encode())
+                store.finalize_artifact("same-id", version, "{}", row_count=0, byte_size=8)
+            for schema, store in zip(schemas, opened[1::2], strict=True):
+                latest = store.get_latest_version("same-id")
+                assert latest is not None and latest.version == 1
+                assert latest.provenance_hash == f"prov-{schema}"
+                assert store.read_blob("same-id", 1) == schema.encode()
+        finally:
+            for closable in reversed(opened):
+                closable.close()
+
+    def test_a_schema_that_does_not_exist_is_refused_by_name(self, postgres_dsn, schemas):
+        # Unquoted DDL folds "Ledger_B" to ledger_b, which is not the schema named.
+        dialect = PostgresDialect(postgres_dsn, schema="ledger_b")
+        try:
+            with pytest.raises(ValueError, match="'ledger_b' does not exist"):
+                dialect.connect()
+        finally:
+            dialect.close()
+
+    def test_a_schema_the_role_cannot_use_is_named_as_such(self, postgres_dsn, schemas):
+        role = f"no_usage_{secrets.token_hex(4)}"
+        _direct_sql(postgres_dsn, f"CREATE ROLE {role} LOGIN PASSWORD 'pw'")
+        dialect = PostgresDialect(
+            psycopg.conninfo.make_conninfo(postgres_dsn, user=role, password="pw"),
+            schema=schemas[0],
+        )
+        try:
+            with pytest.raises(ValueError, match="exists, but this role cannot use it"):
+                dialect.connect()
+        finally:
+            dialect.close()
+            _direct_sql(postgres_dsn, f"DROP ROLE {role}")
+
+    def test_a_check_that_could_not_run_publishes_no_pool(self, postgres_dsn, schemas, monkeypatch):
+        # A pool published before its check would hand out unchecked connections from
+        # then on, here as on a server briefly down at the first connect.
+        dialect = PostgresDialect(postgres_dsn, schema=schemas[0])
+        checked = dialect._require_schema
+
+        def unreachable(pool):
+            raise psycopg.OperationalError("server closed the connection")
+
+        try:
+            monkeypatch.setattr(dialect, "_require_schema", unreachable)
+            with pytest.raises(psycopg.OperationalError):
+                dialect.connect()
+            assert dialect._pool is None
+
+            monkeypatch.setattr(dialect, "_require_schema", checked)
+            conn = dialect.connect()
+            try:
+                assert one(conn.execute("SELECT current_schema() AS s"))["s"] == schemas[0]
+            finally:
+                conn.close()
+        finally:
+            dialect.close()
+
+    @pytest.mark.parametrize(
+        "schema", ["", "1st", "two words", 'quo"te', "a-b", "x" * 64, "pg_catalog", "PG_temp"]
+    )
+    def test_a_name_options_could_not_carry_is_refused(self, schema):
+        with pytest.raises(ValueError, match="schema must be"):
+            PostgresDialect("postgresql:///x", schema=schema)
 
 
 class TestRoundTrip:

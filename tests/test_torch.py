@@ -37,6 +37,7 @@ from datetime import timedelta
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import ModuleType, SimpleNamespace
 
+import psycopg
 import pytest
 import torch
 import torch.distributed as dist
@@ -64,6 +65,7 @@ from vestigo.torch import (
     HostedRun,
     InputChanged,
     Ledger,
+    LedgerConfig,
     LedgerStorage,
     Remote,
     RemoteBlobs,
@@ -125,6 +127,30 @@ def ledger(request, tmp_path: Path) -> Iterator[Ledger]:
         dsn = request.getfixturevalue("postgres_dsn")
     with Ledger(tmp_path / "ledger", dsn=dsn) as ledger:
         yield ledger
+
+
+@pytest.mark.integration
+@pytest.mark.slow
+def test_a_ledger_keeps_its_tables_in_its_schema(postgres_store, postgres_dsn, tmp_path: Path):
+    with psycopg.connect(postgres_dsn, autocommit=True) as conn:
+        conn.execute("DROP SCHEMA IF EXISTS torch_ledger CASCADE")
+        conn.execute("CREATE SCHEMA torch_ledger")
+    try:
+        with LedgerConfig(tmp_path / "ledger", dsn=postgres_dsn, schema="torch_ledger").open():
+            pass
+        with psycopg.connect(postgres_dsn) as conn:
+            placed = conn.execute(
+                "SELECT schemaname FROM pg_catalog.pg_tables WHERE tablename = 'build_attempts'"
+            ).fetchall()
+        assert placed == [("torch_ledger",)]
+    finally:
+        with psycopg.connect(postgres_dsn, autocommit=True) as conn:
+            conn.execute("DROP SCHEMA torch_ledger CASCADE")
+
+
+def test_a_schema_needs_a_dsn(tmp_path: Path):
+    with pytest.raises(ValueError, match="dsn"):
+        Ledger(tmp_path / "ledger", schema="ledger")
 
 
 def _model(hidden: int = 8) -> nn.Module:

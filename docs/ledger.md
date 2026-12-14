@@ -56,6 +56,14 @@ store = ArtifactStore(
 )
 ```
 
+To keep the ledger's tables apart from a database's other tables, create a schema for
+them and pass it: `PostgresDialect(dsn, schema="ledger")`. Every connection then searches
+that schema alone, in place of the DSN's own `options`, which vestigo replaces with its
+lock timeout. A schema that does not exist is refused on the first connection. Only the
+tables move: two ledgers in one database each need their own artifact directory or blob
+prefix, since blob keys are `id@v=N`. They also share advisory lock keys, so a writer in
+one may wait for a writer in the other although their rows are apart.
+
 `GCSBlobStore` and `AzureBlobStore` take the same arguments. A `BlobSettings` field
 left unset falls back to the provider's ambient credentials.
 
