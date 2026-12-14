@@ -61,6 +61,14 @@ class ArtifactNotFoundError(ValueError):
     """
 
 
+class BlobNotVerified(RuntimeError):
+    """A version's bytes, read with ``verify=True``, do not hash to its recorded digest.
+
+    Also raised when the version records no digest to check against (a row finalized
+    without ``content_sha256``, or from before the column), since nothing was checked.
+    """
+
+
 class ArtifactImportConflict(ValueError):
     """An artifact arriving from elsewhere claims an id another one holds.
 
@@ -4443,16 +4451,38 @@ class ArtifactStore:
         attempt: str | None = None,
         *,
         note_use: bool = True,
+        verify: bool = False,
     ) -> bytes | None:
         """Read a version's Arrow IPC bytes (or ``attempt``'s), or None if not found.
 
         ``note_use=False`` for a read that is housekeeping, not a use retention should see.
+        ``verify=True`` hashes the bytes and raises :class:`BlobNotVerified` unless they
+        match the version's recorded ``content_sha256``; a version that records none
+        raises too. An attempt's bytes have no digest of their own, so ``attempt`` and
+        ``verify`` do not go together.
         """
+        if verify and attempt is not None:
+            raise ValueError("verify checks a version's bytes, not a build attempt's")
+        recorded = None
+        if verify:
+            # Before the bytes: a ready or superseded version keeps its digest and its key.
+            artifact = self.get_artifact(artifact_id, version)
+            recorded = artifact.content_sha256 if artifact is not None else None
         # Reading a version's bytes is a use; reading one build attempt's
         # bytes (finalize checking what it wrote) is not.
-        return self.blob_store.read_blob(
+        data = self.blob_store.read_blob(
             *self._blob_key(artifact_id, version, attempt, note_use=note_use and attempt is None)
         )
+        if verify and data is not None:
+            if not recorded:
+                raise BlobNotVerified(f"{artifact_id}@v={version} records no digest to verify")
+            actual = hashlib.sha256(data).hexdigest()
+            if actual != recorded:
+                raise BlobNotVerified(
+                    f"{artifact_id}@v={version} records digest {recorded[:12]}…, "
+                    f"but its bytes hash to {actual[:12]}…"
+                )
+        return data
 
     def open_blob_reader(self, artifact_id: str, version: int, attempt: str | None = None):
         """Open a streaming reader (context manager) for a blob, or ``None`` if there is none."""

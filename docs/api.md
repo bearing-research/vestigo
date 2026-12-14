@@ -34,7 +34,9 @@ The package exports nothing at its top level; a consumer imports each module.
   `publication_key(token_or_id)`, the stored key for either; the errors it raises
   (`ArtifactNotFoundError`, `ArtifactIdTaken`, `ArtifactImportConflict` and its
   `ArtifactImportInProgress`, `ImportStagingLost` once an upload outlasts
-  `IMPORT_STAGING_TTL_SECONDS`, `BuildLeaseLost`, `StoreSchemaMismatch`);
+  `IMPORT_STAGING_TTL_SECONDS`, `BuildLeaseLost`, `StoreSchemaMismatch`, and
+  `BlobNotVerified` from `read_blob(..., verify=True)`, whose bytes did not hash to
+  the version's recorded digest or which records none);
   `reject_unsafe_artifact_id(artifact_id)`, the check every id passes;
   `attempt_blob_id(artifact_id, attempt)`, the blob id a build attempt writes under;
   `BuildFence`, the type of a finalize's `fence=`.
