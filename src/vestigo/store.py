@@ -4540,6 +4540,78 @@ class ArtifactStore:
         blob_id = attempt_blob_id(artifact_id, attempt) if attempt else artifact_id
         self.blob_store.write_blob(blob_id, version, data)
 
+    def copy_blob(
+        self,
+        source_id: str,
+        source_version: int,
+        artifact_id: str,
+        version: int,
+        content_sha256: str,
+        attempt: str | None = None,
+    ) -> bool:
+        """Write as a version's bytes (``attempt``'s when given) the bytes version
+        ``source_id@v=source_version`` reads, which must record *content_sha256*; False,
+        writing nothing, when it does not (or records none), is not a result, is another
+        tenant's than the version's, keeps its bytes under a key a build attempt may still
+        write, or has no bytes, when the version is not ``building``, or when the bytes
+        written do not hash to *content_sha256*.
+
+        For a writer that hashed its output and found it equal to a stored version's
+        before keeping it: on the local store the bytes are linked, never copied, and the
+        finalize that makes the version ready shares them as it shares any equal bytes
+        (``blob_of``), hashing both first. The source's bytes are read wherever they are
+        kept (a pointer's canonical, the version it reads them from), and hashed once
+        written: the source's record is its writer's word, and its bytes may have
+        changed since.
+        """
+        conn = self._get_connection()
+        try:
+            source = conn.execute(
+                "SELECT state, tenant, content_sha256, superseded_by, blob_of, blob_attempt "
+                "FROM artifact_versions WHERE id = ? AND version = ?",
+                (source_id, source_version),
+            ).fetchone()
+            target = conn.execute(
+                "SELECT state, tenant FROM artifact_versions WHERE id = ? AND version = ?",
+                (artifact_id, version),
+            ).fetchone()
+            # Whose bytes the source reads: a pointer records none of its own, nor a digest.
+            holder = source
+            if source is not None and source["superseded_by"]:
+                holder = conn.execute(
+                    "SELECT content_sha256, blob_of, blob_attempt FROM artifact_versions "
+                    "WHERE id = ? AND version = ?",
+                    _split_ref(source["superseded_by"]),
+                ).fetchone()
+        finally:
+            conn.close()
+        if (
+            source is None
+            or holder is None
+            or target is None
+            or source["state"] not in _RESULT_STATES
+            or target["state"] != "building"
+            or source["tenant"] != target["tenant"]
+            or not content_sha256
+            or (source["content_sha256"] or holder["content_sha256"]) != content_sha256
+            # As ``_equal_bytes``: a build's signed upload URL may write these again.
+            or (holder["blob_of"] is None and holder["blob_attempt"] is not None)
+        ):
+            return False
+        key = self._blob_key(source_id, source_version, None, note_use=False)
+        blob_id = attempt_blob_id(artifact_id, attempt) if attempt else artifact_id
+        if not self.blob_store.copy_blob(*key, blob_id, version):
+            return False
+        try:
+            written = self._streamed_digest(blob_id, version)
+        except BaseException:
+            self.blob_store.delete_blob(blob_id, version)
+            raise
+        if written != content_sha256:
+            self.blob_store.delete_blob(blob_id, version)
+            return False
+        return True
+
     def read_blob(
         self,
         artifact_id: str,

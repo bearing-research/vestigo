@@ -7,6 +7,18 @@ All notable changes to vestigo are recorded here. The format follows
 
 ### Added
 
+- `ArtifactStore.copy_blob(source_id, source_version, artifact_id, version,
+  content_sha256, attempt=None)` writes as a version's bytes the bytes another version
+  reads (through a pointer or `blob_of` alike), only when that version is ready or
+  superseded, of the same tenant, records `content_sha256` and keeps its bytes under a
+  key no build attempt still writes, and the target is `building`; the bytes written
+  are hashed and removed when they differ. `BlobStore.copy_blob`
+  does the same for a blob key. Both return False, writing nothing, when they do not
+  copy. The local store hard-links the file, falling back to a copy where links fail;
+  the object stores stream it through a staged upload. For a writer that hashed an
+  output and found it already stored: the finalize shares the bytes as before, so on
+  the local store a forced rerun of unchanged outputs needs no disk for a second copy
+  (strata#1876). (#154)
 - `ArtifactStore.read_blob(..., verify=True)` hashes the bytes it read and raises the
   new `BlobNotVerified` unless they match the version's recorded `content_sha256`,
   through a pointer or shared bytes alike, or when the version records no digest or is
