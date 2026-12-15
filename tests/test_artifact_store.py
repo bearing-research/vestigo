@@ -5721,6 +5721,30 @@ def _same_size_other_bytes() -> bytes:
     return other
 
 
+def _digestless(store) -> int:
+    """A ready version of ``x`` whose row records no digest, as an old row may."""
+    version = _stored_once(store, "x", "prov-x")
+    conn = store._get_connection()
+    try:
+        conn.execute(
+            "UPDATE artifact_versions SET content_sha256 = NULL WHERE id = ? AND version = ?",
+            ("x", version),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return version
+
+
+def _under_an_attempt(store) -> int:
+    """A ready version of ``x`` whose bytes stay under its build attempt's key."""
+    attempt = "a" * 32
+    version = store.create_artifact("x", "prov-x")
+    store.write_blob("x", version, _SHARED, attempt=attempt)
+    store.finalize_artifact("x", version, "{}", None, len(_SHARED), blob_attempt=attempt)
+    return version
+
+
 class _Crash(BaseException):
     """A process dying where it is raised: nothing after it runs."""
 
@@ -5800,14 +5824,37 @@ class TestEqualBytesAreStoredOnce(_Racing):
             pytest.param(
                 lambda store: (_building(store, "x", "prov-x"), _DIGEST), id="not-a-result"
             ),
+            pytest.param(lambda store: (_digestless(store), None), id="no-digest"),
+            pytest.param(lambda store: (_under_an_attempt(store), _DIGEST), id="attempt-key"),
         ],
     )
     def test_a_copy_is_only_of_the_bytes_the_writer_found(self, store, source):
-        """Another digest, another tenant's version, or bytes no finalize checked."""
+        """Another digest, another tenant's version, bytes no finalize checked, a version
+        recording no digest, or bytes under a key a build's upload URL may still write."""
         version, digest = source(store)
         target = store.create_artifact("y", "prov-y")
 
         assert not store.copy_blob("x", version, "y", target, digest)
+
+        assert not _own_blob(store, "y", target)
+
+    def test_a_copy_never_overwrites_a_version_s_bytes(self, store):
+        """Only a building version takes bytes: a ready one's are immutable."""
+        _stored_once(store, "x", "prov-x")
+        other = _same_size_other_bytes()
+        _stored_once(store, "y", "prov-y", data=other)
+
+        assert not store.copy_blob("x", 1, "y", 1, _DIGEST)
+
+        assert store.read_blob("y", 1) == other
+
+    def test_a_copy_of_bytes_changed_since_their_record_is_removed(self, store):
+        """The source's digest is its writer's word: the bytes copied are hashed."""
+        _stored_once(store, "x", "prov-x")
+        store.blob_store.write_blob("x", 1, _same_size_other_bytes())
+        target = store.create_artifact("y", "prov-y")
+
+        assert not store.copy_blob("x", 1, "y", target, _DIGEST)
 
         assert not _own_blob(store, "y", target)
 

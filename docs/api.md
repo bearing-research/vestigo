@@ -80,7 +80,9 @@ The package exports nothing at its top level; a consumer imports each module.
   artifact_id, version, content_sha256, attempt=None)` copies the bytes a version reads,
   wherever they are kept, for a writer that hashed its output and found it already
   stored; it writes nothing and returns False unless the source is ready or superseded,
-  of the version's tenant, and records `content_sha256`. The finalize then shares them
+  of the version's tenant, records `content_sha256` and keeps its bytes under a key no
+  build attempt still writes, and the version is `building`. It hashes the bytes once
+  written and removes them, returning False, when they differ. The finalize then shares them
   like any equal bytes (`blob_of`), so the local store holds them once throughout.
   A finalize and a release flush every output's bytes (`sync_blobs(keys)`, each file
   then the directory once) before its row is ready, so a caller's own sync only takes
