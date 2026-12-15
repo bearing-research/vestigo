@@ -443,6 +443,71 @@ class TestStagingDir:
         assert [store.staging_dir for store in stores] == [staging] * 3
 
 
+class TestCopyBlob:
+    """A writer that finds its bytes already stored keeps no second copy (strata#1876)."""
+
+    def test_the_local_store_links_the_file(self, tmp_path: Path):
+        store = LocalBlobStore(tmp_path / "blobs")
+        store.write_blob("a", 1, b"weights")
+
+        assert store.copy_blob("a", 1, "b", 1)
+
+        assert store.read_blob("b", 1) == b"weights"
+        source, copy = store._blob_path("a", 1).stat(), store._blob_path("b", 1).stat()
+        assert (copy.st_ino, copy.st_nlink) == (source.st_ino, 2)
+        assert not list((tmp_path / "blobs").glob("*.tmp"))
+
+    def test_a_filesystem_with_no_links_gets_a_copy(self, tmp_path: Path, monkeypatch):
+        store = LocalBlobStore(tmp_path / "blobs")
+        store.write_blob("a", 1, b"weights")
+
+        def no_links(*_args):
+            raise PermissionError("no hard links here")
+
+        monkeypatch.setattr("vestigo.blob_store.os.link", no_links)
+
+        assert store.copy_blob("a", 1, "b", 1)
+
+        assert store.read_blob("b", 1) == b"weights"
+        assert store._blob_path("b", 1).stat().st_nlink == 1
+        assert not list((tmp_path / "blobs").glob("*.tmp"))
+
+    def test_a_link_a_temp_sweep_took_is_copied_instead(self, tmp_path: Path, monkeypatch):
+        """A link has its source's old mtime, so a sweep of idle temp files may take it."""
+        store = LocalBlobStore(tmp_path / "blobs")
+        store.write_blob("a", 1, b"weights")
+        replace = os.replace
+
+        def swept_first(source, target):
+            if str(source).endswith(".tmp") and os.path.samefile(source, store._blob_path("a", 1)):
+                os.unlink(source)
+            return replace(source, target)
+
+        monkeypatch.setattr("vestigo.blob_store.os.replace", swept_first)
+
+        assert store.copy_blob("a", 1, "b", 1)
+
+        assert store.read_blob("b", 1) == b"weights"
+        assert store._blob_path("b", 1).stat().st_nlink == 1
+
+    def test_an_absent_source_writes_nothing(self, tmp_path: Path):
+        store = LocalBlobStore(tmp_path / "blobs")
+
+        assert not store.copy_blob("a", 1, "b", 1)
+
+        assert not store.blob_exists("b", 1)
+        assert not list((tmp_path / "blobs").iterdir())
+
+    def test_an_object_store_streams_it(self, s3_store):
+        s3_store.write_blob("a", 1, b"weights" * 1000)
+
+        assert s3_store.copy_blob("a", 1, "b", 1)
+        assert not s3_store.copy_blob("missing", 1, "c", 1)
+
+        assert s3_store.read_blob("b", 1) == b"weights" * 1000
+        assert not s3_store.blob_exists("c", 1)
+
+
 class TestPublishBlobFromPath:
     def test_round_trip_via_local_backend(self, tmp_path: Path):
         """The default implementation publishes a staged file atomically."""

@@ -177,6 +177,27 @@ class BlobStore(ABC):
         self.publish_blob_from_path(artifact_id, version, source_path)
         source_path.unlink()
 
+    def copy_blob(
+        self, source_id: str, source_version: int, artifact_id: str, version: int
+    ) -> bool:
+        """Store the bytes of blob ``(source_id, source_version)`` as ``(artifact_id,
+        version)``, atomically; False, writing nothing, when the source does not exist.
+
+        The default streams them through ``open_blob_writer``, which on an object store
+        stages the blob whole before its upload; the local store links the file instead, so
+        equal bytes cost no space.
+        """
+        reader = self.open_blob_reader(source_id, source_version)
+        if reader is None:
+            return False
+        with reader as src, self.open_blob_writer(artifact_id, version) as dst:
+            while True:
+                chunk = src.read(BLOB_STREAM_CHUNK_BYTES)
+                if not chunk:
+                    break
+                dst.write(chunk)
+        return True
+
     def sync_blob(self, artifact_id: str, version: int) -> None:
         """Make a blob adopted with ``durable=False`` durable.
 
@@ -351,6 +372,36 @@ class LocalBlobStore(BlobStore):
             return
         if durable:
             _fsync_dir(path.parent)
+
+    def copy_blob(
+        self, source_id: str, source_version: int, artifact_id: str, version: int
+    ) -> bool:
+        """A hard link to the source's file, renamed into place, so the bytes are on disk
+        once; a copy where the filesystem has no links. Both names are the store's, and
+        neither file is ever written again (a write replaces a blob, never edits it)."""
+        source = self._blob_path(source_id, source_version)
+        path = self._blob_path(artifact_id, version)
+        # Named as a write's temp file, so a link a crash left is swept with them.
+        fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        tmp_path.unlink()
+        try:
+            os.link(source, tmp_path)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return super().copy_blob(source_id, source_version, artifact_id, version)
+        try:
+            os.replace(tmp_path, path)
+        except FileNotFoundError:
+            # The link has the source's old mtime, so a temp sweep may have taken it.
+            return super().copy_blob(source_id, source_version, artifact_id, version)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        _fsync_dir(path.parent)
+        return True
 
     def _adopt_by_copy(
         self, artifact_id: str, version: int, source_path: Path, *, durable: bool

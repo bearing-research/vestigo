@@ -4540,6 +4540,60 @@ class ArtifactStore:
         blob_id = attempt_blob_id(artifact_id, attempt) if attempt else artifact_id
         self.blob_store.write_blob(blob_id, version, data)
 
+    def copy_blob(
+        self,
+        source_id: str,
+        source_version: int,
+        artifact_id: str,
+        version: int,
+        content_sha256: str,
+        attempt: str | None = None,
+    ) -> bool:
+        """Write as a version's bytes (``attempt``'s when given) the bytes version
+        ``source_id@v=source_version`` reads, which must record *content_sha256*; False,
+        writing nothing, when it does not, is not a result, is another tenant's than the
+        version's, or has no bytes.
+
+        For a writer that hashed its output and found it equal to a stored version's
+        before keeping it: on the local store the bytes are linked, never copied, and the
+        finalize that makes the version ready shares them as it shares any equal bytes
+        (``blob_of``), hashing both first. The source's bytes are read wherever they are
+        kept (a pointer's canonical, the version it reads them from). The digest is the
+        source's record, not a hash of its bytes, which the finalize then makes.
+        """
+        conn = self._get_connection()
+        try:
+            source = conn.execute(
+                "SELECT state, tenant, content_sha256, superseded_by FROM artifact_versions "
+                "WHERE id = ? AND version = ?",
+                (source_id, source_version),
+            ).fetchone()
+            target = conn.execute(
+                "SELECT tenant FROM artifact_versions WHERE id = ? AND version = ?",
+                (artifact_id, version),
+            ).fetchone()
+            recorded = source["content_sha256"] if source is not None else None
+            if source is not None and not recorded and source["superseded_by"]:
+                # A pointer records no digest of its own: its canonical's is its bytes'.
+                canonical = conn.execute(
+                    "SELECT content_sha256 FROM artifact_versions WHERE id = ? AND version = ?",
+                    _split_ref(source["superseded_by"]),
+                ).fetchone()
+                recorded = canonical["content_sha256"] if canonical is not None else None
+        finally:
+            conn.close()
+        if (
+            source is None
+            or target is None
+            or source["state"] not in _RESULT_STATES
+            or source["tenant"] != target["tenant"]
+            or recorded != content_sha256
+        ):
+            return False
+        key = self._blob_key(source_id, source_version, None, note_use=False)
+        blob_id = attempt_blob_id(artifact_id, attempt) if attempt else artifact_id
+        return self.blob_store.copy_blob(*key, blob_id, version)
+
     def read_blob(
         self,
         artifact_id: str,

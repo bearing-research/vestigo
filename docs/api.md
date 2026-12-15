@@ -73,6 +73,15 @@ The package exports nothing at its top level; a consumer imports each module.
   either way and their `sync_blob` does nothing.
   `ArtifactStore.adopt_blob_file(..., attempt=None, durable=True)` and
   `ArtifactStore.sync_blob(..., attempt=None)` do it under a build attempt's key.
+  Every store's `copy_blob(source_id, source_version, artifact_id, version)` stores a
+  blob's bytes under another key and returns False, writing nothing, when the source is
+  absent: the local store hard-links the file (a copy where links fail), the others
+  stream it through a staged upload. `ArtifactStore.copy_blob(source_id, source_version,
+  artifact_id, version, content_sha256, attempt=None)` copies the bytes a version reads,
+  wherever they are kept, for a writer that hashed its output and found it already
+  stored; it writes nothing and returns False unless the source is ready or superseded,
+  of the version's tenant, and records `content_sha256`. The finalize then shares them
+  like any equal bytes (`blob_of`), so the local store holds them once throughout.
   A finalize and a release flush every output's bytes (`sync_blobs(keys)`, each file
   then the directory once) before its row is ready, so a caller's own sync only takes
   that wait off their path. The flush reaches this host's page cache only: a writer on

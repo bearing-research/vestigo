@@ -5682,6 +5682,16 @@ def _staged(store, artifact_id: str, provenance: str, data: bytes = _SHARED) -> 
     return StagedVersion(artifact_id, version, "{}", None, len(data), digest)
 
 
+_DIGEST = hashlib.sha256(_SHARED).hexdigest()
+
+
+def _building(store, artifact_id: str, provenance: str) -> int:
+    """A version of *artifact_id* whose bytes are written but never finalized."""
+    version = store.create_artifact(artifact_id, provenance)
+    store.write_blob(artifact_id, version, _SHARED)
+    return version
+
+
 def _reads(store, artifact_id: str, version: int) -> tuple[str, str | None, str | None]:
     """The version's state, the canonical it was overtaken by, and the blob key it reads."""
     conn = store._get_connection()
@@ -5742,6 +5752,64 @@ class TestEqualBytesAreStoredOnce(_Racing):
         # A retry answers with the version itself.
         again = store.finalize_artifact("x", second, "{}", None, len(_SHARED))
         assert (again.id, again.version) == ("x", 2)
+
+    def test_a_rerun_that_copies_the_stored_bytes_keeps_one_copy(self, store):
+        """A writer that hashed its output and found it stored copies the stored bytes in
+        place of writing its own: linked, then shared like any equal bytes (strata#1876)."""
+        _stored_once(store, "x", "prov-x")
+        second = store.create_artifact("x", "prov-x")
+
+        assert store.copy_blob("x", 1, "x", second, _DIGEST)
+        store.finalize_artifact("x", second, "{}", None, len(_SHARED), content_sha256=_DIGEST)
+
+        assert _reads(store, "x", 2) == ("ready", None, "x@v=1")
+        assert not _own_blob(store, "x", 2)
+        assert store.read_blob("x", 2) == _SHARED
+        assert store.blob_store._blob_path("x", 1).stat().st_nlink == 1
+        assert store.stats()["total_bytes"] == len(_SHARED)
+        assert store.verify_artifacts() == []
+
+    def test_a_copy_reads_where_the_source_keeps_its_bytes(self, store):
+        """The source's own key may hold nothing: it reads another's bytes (blob_of)."""
+        _stored_once(store, "x", "prov-x")
+        _stored_once(store, "x", "prov-x")
+        assert _reads(store, "x", 2) == ("ready", None, "x@v=1")
+        third = store.create_artifact("y", "prov-y")
+
+        assert store.copy_blob("x", 2, "y", third, _DIGEST)
+
+        assert store.blob_store.read_blob("y", third) == _SHARED
+
+    def test_a_copy_of_a_version_whose_bytes_are_gone_writes_nothing(self, store):
+        _stored_once(store, "x", "prov-x")
+        store.blob_store.delete_blob("x", 1)
+        version = store.create_artifact("y", "prov-y")
+
+        assert not store.copy_blob("x", 1, "y", version, _DIGEST)
+
+        assert not _own_blob(store, "y", version)
+
+    @pytest.mark.parametrize(
+        "source",
+        [
+            pytest.param(lambda store: (_stored_once(store, "x", "prov-x"), "0" * 64), id="digest"),
+            pytest.param(
+                lambda store: (_stored_once(store, "x", "prov-x", tenant="other"), _DIGEST),
+                id="tenant",
+            ),
+            pytest.param(
+                lambda store: (_building(store, "x", "prov-x"), _DIGEST), id="not-a-result"
+            ),
+        ],
+    )
+    def test_a_copy_is_only_of_the_bytes_the_writer_found(self, store, source):
+        """Another digest, another tenant's version, or bytes no finalize checked."""
+        version, digest = source(store)
+        target = store.create_artifact("y", "prov-y")
+
+        assert not store.copy_blob("x", version, "y", target, digest)
+
+        assert not _own_blob(store, "y", target)
 
     @pytest.mark.parametrize("together", [False, True], ids=["finalize", "together"])
     def test_a_holder_whose_bytes_are_gone_is_not_read_and_the_copy_stays(self, store, together):
