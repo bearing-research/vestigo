@@ -5,6 +5,8 @@ All notable changes to vestigo are recorded here. The format follows
 
 ## Unreleased
 
+## 0.11.0 - 2026-12-17
+
 ### Added
 
 - `ArtifactStore.copy_blob(source_id, source_version, artifact_id, version,
